@@ -416,7 +416,7 @@ async function runPassphraseSessionSuite(ctx: SuiteContext): Promise<CaseResult[
   return results;
 }
 
-export const passphraseSessionSuite: TestSuiteDefinition = {
+export const hiddenWalletSessionSuite: TestSuiteDefinition = {
   id: 'passphrase-session',
   title: 'Passphrase Session 容量压测与多隐藏钱包切换测试',
   description:

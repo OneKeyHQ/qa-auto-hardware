@@ -308,7 +308,7 @@ async function runPassphraseSpecialSuite(ctx: SuiteContext): Promise<CaseResult[
   return results;
 }
 
-export const passphraseSpecialSuite: TestSuiteDefinition = {
+export const hiddenWalletSpecialSuite: TestSuiteDefinition = {
   id: 'passphrase-special',
   title: '特殊字符 Passphrase 测试（9 组多语种/符号 × BTC/EVM/DNX）',
   description:

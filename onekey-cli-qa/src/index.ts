@@ -217,6 +217,12 @@ program
       process.exitCode = 1;
       return;
     }
+    const hiddenWalletProtectionEnabled =
+      device.passphraseProtection === true
+        ? true
+        : device.passphraseProtection === false
+          ? false
+          : null;
     console.log(
       JSON.stringify(
         {
@@ -231,7 +237,7 @@ program
           bootloaderVersion: device.bootloaderVersion,
           initialized: device.initialized,
           unlocked: device.unlocked,
-          passphraseProtection: device.passphraseProtection,
+          passphraseProtection: hiddenWalletProtectionEnabled,
           randomKeypad: device.randomKeypad,
         },
         null,

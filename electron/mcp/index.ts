@@ -851,7 +851,7 @@ export class QAAutoHardwareMcpServer {
 
     // Legacy SSE message endpoint
     app.post('/message', async (req: Request, res: Response) => {
-      const sessionId = req.query.sessionId as string;
+      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
       
       if (!sessionId) {
         res.status(400).json({ error: 'Missing sessionId parameter' });

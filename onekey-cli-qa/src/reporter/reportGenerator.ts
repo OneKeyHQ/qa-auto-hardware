@@ -5,7 +5,7 @@ import type { CaseStatus, ConfirmMode, QaRunReport, SuiteResult } from '../types
 
 function escapeMd(val?: string): string {
   if (!val) return '';
-  return val.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  return val.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
 }
 
 function formatDuration(ms: number): string {

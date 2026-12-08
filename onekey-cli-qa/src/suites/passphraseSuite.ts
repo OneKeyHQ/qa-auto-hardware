@@ -118,7 +118,7 @@ async function runPassphraseSuite(ctx: SuiteContext): Promise<CaseResult[]> {
   return results;
 }
 
-export const passphraseSuite: TestSuiteDefinition = {
+export const hiddenWalletSuite: TestSuiteDefinition = {
   id: 'passphrase',
   title: 'Passphrase 与隐藏钱包会话隔离校验',
   description:

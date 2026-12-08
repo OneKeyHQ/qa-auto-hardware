@@ -11,10 +11,10 @@ import { functionalSuite } from './functionalSuite';
 import { importSlip39VerifySuite } from './importSlip39VerifySuite';
 import { importWalletVerifySuite } from './importWalletVerifySuite';
 import { mnemonicAddressSuite } from './mnemonicAddressSuite';
-import { passphraseSessionSuite } from './passphraseSessionSuite';
-import { passphraseSpecialSuite } from './passphraseSpecialSuite';
-import { passphraseSuite } from './passphraseSuite';
-import { passphraseVariantsSuite } from './passphraseVariantsSuite';
+import { hiddenWalletSessionSuite } from './passphraseSessionSuite';
+import { hiddenWalletSpecialSuite } from './passphraseSpecialSuite';
+import { hiddenWalletSuite } from './passphraseSuite';
+import { hiddenWalletVariantsSuite } from './passphraseVariantsSuite';
 import { pubkeySuite } from './pubkeySuite';
 import { pubkeyVariantSuite } from './pubkeyVariantSuite';
 import { receiveAddressVerifySuite } from './receiveAddressVerifySuite';
@@ -43,10 +43,10 @@ export const ALL_SUITES: TestSuiteDefinition[] = [
   receiveAddressVerifySuite,
   chainMethodsSuite,
   securityCheckSuite,
-  passphraseSuite,
-  passphraseVariantsSuite,
-  passphraseSpecialSuite,
-  passphraseSessionSuite,
+  hiddenWalletSuite,
+  hiddenWalletVariantsSuite,
+  hiddenWalletSpecialSuite,
+  hiddenWalletSessionSuite,
   attachToPinSuite,
   slip39Suite,
   slip39CheckBackupSuite,

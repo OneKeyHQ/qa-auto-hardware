@@ -632,7 +632,7 @@ async function runPassphraseVariantsSuite(ctx: SuiteContext): Promise<CaseResult
   return results;
 }
 
-export const passphraseVariantsSuite: TestSuiteDefinition = {
+export const hiddenWalletVariantsSuite: TestSuiteDefinition = {
   id: 'passphrase-variants',
   title: 'Passphrase 4 态变体全量校验（normal / empty / 密语1 / 密语2）',
   description:
