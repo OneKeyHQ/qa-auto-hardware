@@ -29,6 +29,13 @@ import {
   type DeviceTestSetId,
 } from '../../electron/mcp/sequenceSets';
 import { DEVICE_OCR_SCENES } from '../ocr/deviceScenes';
+import {
+  matchTargetTextBox,
+  type FrameStabilityOptions,
+  type FrameStabilityResult,
+  type OcrBoxItem,
+  type ScreenAnalysis,
+} from '../ocr';
 import { executeClickStep, executeSwipeStep } from '../../electron/mcp/utils/executeStep';
 import {
   getAutomationPresetEntries,
@@ -81,6 +88,7 @@ interface LogEntry {
 }
 
 interface SequenceOcrResult {
+  requestId?: string;
   success: boolean;
   words: string[];
   confidence?: number;
@@ -91,6 +99,7 @@ interface SequenceOcrResult {
 }
 
 interface SequenceVerifyOcrResult {
+  requestId?: string;
   success: boolean;
   optionIndex: number;
   wordIndex: number;
@@ -98,6 +107,22 @@ interface SequenceVerifyOcrResult {
   rawOptions?: string[];
   matchedOptions?: string[];
   mnemonicWords?: string[];
+  numberRawText?: string;
+  clickCoord?: { x: number; y: number };
+  reason?: string;
+}
+
+interface SequenceScreenScanResult {
+  requestId?: string;
+  success: boolean;
+  text: string;
+  confidence: number;
+  elapsedMs: number;
+  frameWidth: number;
+  frameHeight: number;
+  boxes: OcrBoxItem[];
+  analysis: ScreenAnalysis;
+  calibrated: boolean;
   reason?: string;
 }
 
@@ -125,7 +150,14 @@ interface SequenceExecutionResult {
   };
 }
 
-const SEQUENCE_OCR_TIMEOUT_MS = 2 * 60 * 1000;
+const SEQUENCE_OCR_TIMEOUT_MS = 45 * 1000;
+const VERIFY_COMPLETE_TEXT_PATTERN =
+  /已确认|已完成|已验证|备份完成|完成|成功|继续|下一|分片|verified|confirmed|complete|success|done|continue|next/i;
+const MIN_VERIFY_QUESTIONS_FOR_FALLBACK_EXIT = 3;
+
+function createOcrRequestId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 function hasSwipeTarget(step: AutoStep): step is AutoStep & { swipeTo: { x: number; y: number } } {
   return step.swipeTo !== undefined;
@@ -164,6 +196,10 @@ function ControlPanel() {
 
   // Ref to track if auto operation should be cancelled
   const autoOperationCancelledRef = useRef(false);
+  const isAutoRunningRef = useRef(false);
+  const logSeqRef = useRef(0);
+  const stateRef = useRef(state);
+  stateRef.current = state;
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
@@ -184,6 +220,11 @@ function ControlPanel() {
 
   useEffect(() => {
     storeDeviceTestSet(state.selectedDeviceTestSet);
+    window.dispatchEvent(
+      new CustomEvent('qa-auto-hw:device-changed', {
+        detail: { deviceTestSetId: state.selectedDeviceTestSet },
+      })
+    );
   }, [state.selectedDeviceTestSet]);
 
   // Reflect arm state pushed from main process (e.g. MCP-side connect/disconnect)
@@ -220,11 +261,22 @@ function ControlPanel() {
   const addLog = useCallback((action: string, detail: string) => {
     const now = new Date();
     const time = now.toLocaleTimeString('zh-CN', { hour12: false });
+    logSeqRef.current += 1;
+    const nextId = logSeqRef.current;
     setLogs(prev => [
-      { id: Date.now(), time, action, detail },
+      { id: nextId, time, action, detail },
       ...prev.slice(0, 49),
     ]);
   }, []);
+
+  // Receive MCP stop-sequence signal from main process so remote stop aborts UI execution immediately.
+  useEffect(() => {
+    if (!window.electronAPI?.onMcpStopSequence) return undefined;
+    return window.electronAPI.onMcpStopSequence(() => {
+      autoOperationCancelledRef.current = true;
+      addLog('自动', '收到 MCP 停止信号，正在中止当前序列...');
+    });
+  }, [addLog]);
 
   const resolveSequenceStepsForUi = useCallback(async (
     sequence: AutoSequence,
@@ -272,6 +324,83 @@ function ControlPanel() {
   }, [sendCommandToServer, state.serverIP]);
 
   const delay = (ms: number): Promise<void> => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+  const waitForStableViaCamera = useCallback(
+    (options?: FrameStabilityOptions): Promise<FrameStabilityResult> =>
+      new Promise<FrameStabilityResult>((resolve) => {
+        const requestId = createOcrRequestId('stable');
+        const maxWait = Math.max(800, (options?.maxWaitMs ?? 2400) + 800);
+        let settled = false;
+        const handler = (e: Event) => {
+          if (settled) return;
+          const detail = (e as CustomEvent).detail as (FrameStabilityResult & { requestId?: string }) | undefined;
+          if (detail?.requestId && detail.requestId !== requestId) return;
+          settled = true;
+          clearTimeout(timer);
+          window.removeEventListener('qa-auto-hw:wait-stable-result', handler);
+          resolve({
+            settled: !!detail?.settled,
+            elapsedMs: detail?.elapsedMs ?? 0,
+            lastDiff: detail?.lastDiff ?? 0,
+            samples: detail?.samples ?? 0,
+          });
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          window.removeEventListener('qa-auto-hw:wait-stable-result', handler);
+          resolve({ settled: false, elapsedMs: maxWait, lastDiff: 255, samples: 0 });
+        }, maxWait);
+
+        window.addEventListener('qa-auto-hw:wait-stable-result', handler);
+        window.dispatchEvent(
+          new CustomEvent('qa-auto-hw:trigger-wait-stable', {
+            detail: { ...(options || {}), requestId },
+          })
+        );
+      }),
+    []
+  );
+
+  const scanScreenViaCamera = useCallback(
+    (
+      deviceTestSetId: DeviceTestSetId,
+      options?: { waitStable?: boolean; minDelayMs?: number; maxWaitMs?: number }
+    ): Promise<SequenceScreenScanResult | null> =>
+      new Promise<SequenceScreenScanResult | null>((resolve) => {
+        const requestId = createOcrRequestId('scan');
+        let settled = false;
+        const handler = (e: Event) => {
+          if (settled) return;
+          const detail = (e as CustomEvent).detail as SequenceScreenScanResult | undefined;
+          if (detail?.requestId && detail.requestId !== requestId) return;
+          settled = true;
+          clearTimeout(timer);
+          window.removeEventListener('qa-auto-hw:screen-scan-result', handler);
+          resolve(detail ?? null);
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          window.removeEventListener('qa-auto-hw:screen-scan-result', handler);
+          resolve(null);
+        }, 12000);
+
+        window.addEventListener('qa-auto-hw:screen-scan-result', handler);
+        window.dispatchEvent(
+          new CustomEvent('qa-auto-hw:trigger-screen-scan', {
+            detail: {
+              requestId,
+              deviceTestSetId,
+              waitStable: options?.waitStable,
+              minDelayMs: options?.minDelayMs,
+              maxWaitMs: options?.maxWaitMs,
+            },
+          })
+        );
+      }),
+    []
+  );
 
   const syncArmStateToMain = useCallback(
     async (updates: Partial<ControlPanelState>) => {
@@ -739,6 +868,9 @@ function ControlPanel() {
       const isSlip39Create = targetId.startsWith('create-slip39-');
 
       autoOperationCancelledRef.current = false;
+      isAutoRunningRef.current = true;
+      let lastArmX: number | undefined;
+      let lastArmY: number | undefined;
       setState((prev) => ({
         ...prev,
         isAutoRunning: true,
@@ -757,6 +889,11 @@ function ControlPanel() {
           hco: armContext.resourceHandle,
           daima,
         });
+        const xyMatch = daima.match(/X(\d+)Y(\d+)/i);
+        if (xyMatch) {
+          lastArmX = parseInt(xyMatch[1], 10);
+          lastArmY = parseInt(xyMatch[2], 10);
+        }
       };
       const stepConfig = { clickDelay: ARM_CONTROLLER_CONFIG.clickDelay, zUp: ARM_CONTROLLER_CONFIG.zUp };
 
@@ -782,6 +919,24 @@ function ControlPanel() {
             await delay(step.delayBefore ?? 0);
           }
 
+          if (step.waitForText) {
+            const waitTargets = Array.isArray(step.waitForText) ? step.waitForText : [step.waitForText];
+            const waitDeadline = Date.now() + 10000;
+            let matchedWait = false;
+            while (Date.now() < waitDeadline && !autoOperationCancelledRef.current) {
+              const scan = await scanScreenViaCamera(deviceTestSetId, { waitStable: false });
+              if (scan?.success && matchTargetTextBox(scan.boxes, waitTargets)) {
+                matchedWait = true;
+                addLog('OCR', `${step.label} - 等待目标文本 [${waitTargets.join('/')}] 已就绪`);
+                break;
+              }
+              await delay(250);
+            }
+            if (!matchedWait && !autoOperationCancelledRef.current) {
+              addLog('OCR', `${step.label} - 等待 [${waitTargets.join('/')}] 超时，按默认坐标继续`);
+            }
+          }
+
           if (step.verifyWord) {
             const vw = step.verifyWord;
             const VIEW_X = 259, VIEW_Y = 0; // 相机取景位（臂让开屏幕）
@@ -795,23 +950,27 @@ function ControlPanel() {
             };
             const readField = async (): Promise<string> => {
               await send(`X${VIEW_X}Y${VIEW_Y}`);
-              await delay(1200); // 等臂让开 + 相机稳定
+              await waitForStableViaCamera({ minDelayMs: 400, maxWaitMs: 1800 }); // 帧差检测等臂让开 + 画面稳定
               return await new Promise<string>((resolve) => {
+                const requestId = createOcrRequestId('field');
                 let settled = false;
                 const handler = (e: Event) => {
                   if (settled) return;
+                  const detail = (e as CustomEvent).detail as { requestId?: string; text?: string } | undefined;
+                  if (detail?.requestId && detail.requestId !== requestId) return;
                   settled = true;
+                  clearTimeout(timer);
                   window.removeEventListener('qa-auto-hw:field-ocr-result', handler);
-                  resolve(String((e as CustomEvent).detail?.text ?? '').toLowerCase());
+                  resolve(String(detail?.text ?? '').toLowerCase());
                 };
-                window.addEventListener('qa-auto-hw:field-ocr-result', handler);
-                window.dispatchEvent(new CustomEvent('qa-auto-hw:trigger-field-ocr', { detail: {} }));
-                setTimeout(() => {
+                const timer = setTimeout(() => {
                   if (settled) return;
                   settled = true;
                   window.removeEventListener('qa-auto-hw:field-ocr-result', handler);
                   resolve('');
                 }, 8000);
+                window.addEventListener('qa-auto-hw:field-ocr-result', handler);
+                window.dispatchEvent(new CustomEvent('qa-auto-hw:trigger-field-ocr', { detail: { requestId } }));
               });
             };
             // 归一化后编辑距离 ≤ 1（替换/插入/删除各容忍 1 处）视为匹配。
@@ -906,71 +1065,126 @@ function ControlPanel() {
               await send(`Z${ARM_CONTROLLER_CONFIG.zUp}`);
             };
 
-            const runVerifyOcrOnce = (): Promise<SequenceVerifyOcrResult> => Promise.race([
+            const runVerifyOcrOnce = (): Promise<SequenceVerifyOcrResult> =>
               new Promise<SequenceVerifyOcrResult>((resolve) => {
+                const requestId = createOcrRequestId('verify');
+                let settled = false;
                 const handler = (e: Event) => {
+                  if (settled) return;
+                  const detail = (e as CustomEvent).detail as SequenceVerifyOcrResult | undefined;
+                  if (detail?.requestId && detail.requestId !== requestId) return;
+                  settled = true;
+                  clearTimeout(timer);
                   window.removeEventListener('qa-auto-hw:verify-ocr-result', handler);
-                  resolve((e as CustomEvent).detail);
+                  resolve(
+                    detail ?? {
+                      success: false,
+                      optionIndex: -1,
+                      wordIndex: -1,
+                      correctWord: '',
+                      mnemonicWords: [],
+                      reason: 'Empty verify OCR response',
+                    }
+                  );
                 };
+                const timer = setTimeout(() => {
+                  if (settled) return;
+                  settled = true;
+                  window.removeEventListener('qa-auto-hw:verify-ocr-result', handler);
+                  resolve({
+                    requestId,
+                    success: false,
+                    optionIndex: -1,
+                    wordIndex: -1,
+                    correctWord: '',
+                    mnemonicWords: [],
+                    reason: 'Verify OCR timed out',
+                  });
+                }, SEQUENCE_OCR_TIMEOUT_MS);
+
                 window.addEventListener('qa-auto-hw:verify-ocr-result', handler);
                 const verifyScenes = DEVICE_OCR_SCENES[deviceTestSetId].verifyWallet;
                 window.dispatchEvent(
                   new CustomEvent('qa-auto-hw:trigger-verify-ocr', {
                     detail: {
+                      requestId,
                       deviceTestSetId,
                       numberSceneConfig: verifyScenes?.number,
                       optionsSceneConfig: verifyScenes?.options,
                     },
                   })
                 );
-              }),
-              new Promise<SequenceVerifyOcrResult>((resolve) =>
-                setTimeout(
-                  () =>
-                    resolve({
-                      success: false,
-                      optionIndex: -1,
-                      wordIndex: -1,
-                      correctWord: '',
-                      mnemonicWords: [],
-                      reason: 'Verify OCR timed out',
-                    }),
-                  SEQUENCE_OCR_TIMEOUT_MS
-                )
-              ),
-            ]);
+              });
 
             // 是否检测到验证正常结束(完成页/无新题)。用于区分"正常退出"与"耗尽上限退出"
             let verifyCompleted = false;
             for (let questionIdx = 0; questionIdx < maxQuestions; questionIdx++) {
+              if (autoOperationCancelledRef.current) {
+                addLog('自动', '操作已取消');
+                return {
+                  success: false,
+                  message: `Sequence "${sequence.name}" stopped by user during verification`,
+                  sequenceId: targetId,
+                  sequenceName: sequence.name,
+                  deviceTestSetId,
+                  stepsCompleted,
+                  totalSteps: steps.length,
+                };
+              }
               const verifyRound = finishedVerifySteps + 1;
               addLog('验证', isLoopVerify ? `开始第 ${verifyRound} 题确认 OCR` : `开始第 ${verifyRound}/${totalVerifySteps} 次确认题 OCR`);
               await send(`X${step.x}Y${step.y}`);
-              addLog('自动', `${step.label} - 移动到 (${step.x},${step.y})，等待验证OCR...`);
-              // 选项弹层有滑入动画，settle 时间不足会读到残缺/动画中的帧，
-              // 是"只读到2行→点错行"的主因。加长到 2600ms 等动画彻底结束
-              await delay(2600);
+              addLog('自动', `${step.label} - 移动到 (${step.x},${step.y})，等待画面稳定并验证OCR...`);
+              // 用轻量帧差稳定性检测替代固定 2600ms 死等：动画结束即刻识别，动画未完则自动等到稳定。
+              const preStable = await waitForStableViaCamera({ minDelayMs: 600, maxWaitMs: 2800 });
+              console.log(
+                `[ControlPanel] Verify pre-OCR stability: settled=${preStable.settled}, elapsed=${preStable.elapsedMs}ms, diff=${preStable.lastDiff.toFixed(2)}`
+              );
 
               // 选项弹层可能仍在滑入动画中，导致选项误读/漏读；失败后稍等重拍
               // (设备错误页"助记词不正确"重拍也不会变化，直接跳过快速重试)
               let verifyResult = await runVerifyOcrOnce();
+              const isImmediateExitReason = (res: SequenceVerifyOcrResult): boolean => {
+                const reasonText = String(res.reason || '');
+                const numText = String(res.numberRawText || '');
+                return reasonText.includes('不正确')
+                  || numText.includes('不正确')
+                  || /onekey/i.test(reasonText)
+                  || /onekey/i.test(numText)
+                  || (isLoopVerify && answeredCount > 0 && VERIFY_COMPLETE_TEXT_PATTERN.test(numText));
+              };
               // 提高重试次数(5)：读不满3行/找不到目标词都属于可自愈的坏帧。
-              // 但"助记词不正确"错误页和锁屏页无需在这里重试(交给下方的恢复分支)
+              // 但"助记词不正确"错误页、锁屏页和明确的完成页无需在这里重试
               for (
                 let retry = 1;
-                retry <= 5 && !verifyResult.success &&
-                  !String(verifyResult.reason || '').includes('不正确') &&
-                  !/onekey/i.test(String(verifyResult.reason || ''));
+                retry <= 5 && !verifyResult.success && !autoOperationCancelledRef.current &&
+                  !isImmediateExitReason(verifyResult);
                 retry++
               ) {
                 addLog('验证', `第 ${verifyRound} 题OCR失败(${verifyResult.reason || 'unknown'})，重试 ${retry}/5...`);
                 await delay(1500);
+                if (autoOperationCancelledRef.current) break;
                 verifyResult = await runVerifyOcrOnce();
+              }
+
+              if (autoOperationCancelledRef.current) {
+                addLog('自动', '操作已取消');
+                return {
+                  success: false,
+                  message: `Sequence "${sequence.name}" stopped by user during verification`,
+                  sequenceId: targetId,
+                  sequenceName: sequence.name,
+                  deviceTestSetId,
+                  stepsCompleted,
+                  totalSteps: steps.length,
+                };
               }
 
               if (!verifyResult.success) {
                 const reason = verifyResult.reason || 'unknown reason';
-                if (isLoopVerify && /onekey/i.test(reason)) {
+                const numberText = String(verifyResult.numberRawText || '');
+                const combinedDiagnostic = `${numberText} ${reason}`;
+                if (isLoopVerify && /onekey/i.test(combinedDiagnostic)) {
                   // OCR 读到锁屏页的"OneKey Pro 2"字样：设备在等待期间自动锁屏了。
                   // 自愈：双击点亮 -> 点击解锁 -> PIN 1111 -> 确认，解锁后回到原验证题
                   addLog('验证', '检测到设备已锁屏，自动解锁恢复...');
@@ -988,15 +1202,13 @@ function ControlPanel() {
                   await delay(2500);
                   continue;
                 }
-                if (isLoopVerify && reason.includes('不正确')) {
+                if (isLoopVerify && combinedDiagnostic.includes('不正确')) {
                   // 设备提示助记词不正确：点 重试 -> 验证 重新进入验证轮次。
-                  // 限制重做次数，避免残留"不正确"帧触发无限重做（分片其实已完成）
+                  // 达到重试上限时明确抛错，绝不静默当成通过放行。
                   if (mnemonicIncorrectRecoveries >= MAX_INCORRECT_RECOVERIES) {
-                    // 已重做多次仍读到"不正确"：多为分片其实已完成、只是扫到残留错误帧。
-                    // 退出循环交给后续步骤(点确认/继续)；若真未完成，下一步截图会重新报错
-                    addLog('验证', `已重做${MAX_INCORRECT_RECOVERIES}次仍读到"不正确"，判定分片已完成并退出循环`);
-                    verifyCompleted = true;
-                    break;
+                    throw new Error(
+                      `验证连续 ${MAX_INCORRECT_RECOVERIES} 次触发"助记词不正确"，判定助记词识别或点击存在错误`
+                    );
                   }
                   mnemonicIncorrectRecoveries += 1;
                   addLog('验证', `设备提示"助记词不正确"，自动点击 重试 -> 验证 重新验证 (${mnemonicIncorrectRecoveries}/${MAX_INCORRECT_RECOVERIES})...`);
@@ -1011,12 +1223,25 @@ function ControlPanel() {
                 if (
                   isLoopVerify &&
                   answeredCount > 0 &&
+                  VERIFY_COMPLETE_TEXT_PATTERN.test(numberText)
+                ) {
+                  // 正向检测到完成/确认页文案，安全退出验证循环
+                  addLog('验证', `检测到验证完成页文案("${numberText}")，验证完成(共答 ${answeredCount} 题)`);
+                  verifyCompleted = true;
+                  break;
+                }
+                if (
+                  isLoopVerify &&
+                  answeredCount >= MIN_VERIFY_QUESTIONS_FOR_FALLBACK_EXIT &&
                   (reason.startsWith('Failed to detect verification word index') ||
                     reason.startsWith('No option words recognized'))
                 ) {
-                  // 已答过题且当前页面检测不到新题号/选项（如"助记词已确认"提示页）：
-                  // 验证流程已经通过，退出循环交给后续步骤点继续
-                  addLog('验证', `未检测到新的验证题，验证完成(共答 ${answeredCount} 题)`);
+                  // 已至少答满 3 题且当前页面检测不到新题号/选项（如纯图标/未命中关键字的完成页）：
+                  // 退出循环交给后续步骤点继续
+                  addLog(
+                    '验证',
+                    `已答满 ${answeredCount} 题且未检测到新的验证题(numberText="${numberText || '(empty)'}")，判定验证完成`
+                  );
                   verifyCompleted = true;
                   break;
                 }
@@ -1032,9 +1257,11 @@ function ControlPanel() {
               }
 
               const option = ocrVerifyConfig.options[verifyResult.optionIndex];
+              const clickTarget = verifyResult.clickCoord ?? { x: option.x, y: option.y };
+              const usedCalibrated = !!verifyResult.clickCoord;
               addLog(
                 '验证',
-                `单词 #${verifyResult.wordIndex} -> ${verifyResult.correctWord.toUpperCase()} (选项${verifyResult.optionIndex + 1})`
+                `单词 #${verifyResult.wordIndex} -> ${verifyResult.correctWord.toUpperCase()} (选项${verifyResult.optionIndex + 1}${usedCalibrated ? ', 标定坐标' : ''})`
               );
               if (Array.isArray(verifyResult.mnemonicWords) && verifyResult.mnemonicWords.length > 0) {
                 addLog(
@@ -1049,20 +1276,20 @@ function ControlPanel() {
                 addLog('验证', `匹配选项: ${verifyResult.matchedOptions.join(', ')}`);
               }
 
-              await tapAt(option.x, option.y);
+              await tapAt(clickTarget.x, clickTarget.y);
 
               answeredCount += 1;
               finishedVerifySteps += 1;
               addLog(
                 '验证',
                 isLoopVerify
-                  ? `第 ${verifyRound} 题已点击选项${verifyResult.optionIndex + 1} (${option.x},${option.y})`
-                  : `第 ${verifyRound}/${totalVerifySteps} 题已点击选项${verifyResult.optionIndex + 1} (${option.x},${option.y})`
+                  ? `第 ${verifyRound} 题已点击选项${verifyResult.optionIndex + 1} (${clickTarget.x},${clickTarget.y})${usedCalibrated ? ' [标定]' : ''}`
+                  : `第 ${verifyRound}/${totalVerifySteps} 题已点击选项${verifyResult.optionIndex + 1} (${clickTarget.x},${clickTarget.y})${usedCalibrated ? ' [标定]' : ''}`
               );
 
               if (!isLoopVerify) break;
-              // 等待设备切换到下一题或完成页
-              await delay(2200);
+              // 等待设备切换到下一题或完成页并稳定
+              await waitForStableViaCamera({ minDelayMs: 500, maxWaitMs: 2400 });
             }
             // 循环模式下若跑满上限仍未检测到"完成"，说明验证卡住(反复锁屏/持续误读)，
             // 不能静默当成通过——抛错让整条序列失败暴露问题
@@ -1072,37 +1299,51 @@ function ControlPanel() {
           } else if (step.ocrCapture) {
             const ocrCaptureConfig = typeof step.ocrCapture === 'object' ? step.ocrCapture : {};
             await send(`X${step.x}Y${step.y}`);
-            addLog('自动', `${step.label} - 移动到 (${step.x},${step.y})，等待OCR识别...`);
-            await delay(1600);
+            addLog('自动', `${step.label} - 移动到 (${step.x},${step.y})，等待画面稳定并OCR识别...`);
+            await waitForStableViaCamera({ minDelayMs: 500, maxWaitMs: 2200 });
 
-            const runMnemonicOcrOnce = (): Promise<SequenceOcrResult> => Promise.race([
+            const runMnemonicOcrOnce = (): Promise<SequenceOcrResult> =>
               new Promise<SequenceOcrResult>((resolve) => {
+                const requestId = createOcrRequestId('mnemonic');
+                let settled = false;
                 const handler = (e: Event) => {
+                  if (settled) return;
+                  const detail = (e as CustomEvent).detail as SequenceOcrResult | undefined;
+                  if (detail?.requestId && detail.requestId !== requestId) return;
+                  settled = true;
+                  clearTimeout(timer);
                   window.removeEventListener('qa-auto-hw:ocr-result', handler);
-                  resolve((e as CustomEvent).detail);
+                  resolve(
+                    detail ?? {
+                      success: false,
+                      words: [],
+                      reason: 'Empty mnemonic OCR response',
+                    }
+                  );
                 };
+                const timer = setTimeout(() => {
+                  if (settled) return;
+                  settled = true;
+                  window.removeEventListener('qa-auto-hw:ocr-result', handler);
+                  resolve({
+                    requestId,
+                    success: false,
+                    words: [],
+                    reason: 'Mnemonic OCR timed out',
+                  });
+                }, SEQUENCE_OCR_TIMEOUT_MS);
+
                 window.addEventListener('qa-auto-hw:ocr-result', handler);
                 window.dispatchEvent(
                   new CustomEvent('qa-auto-hw:trigger-ocr', {
                     detail: {
                       ...ocrCaptureConfig,
+                      requestId,
                       deviceTestSetId,
                     },
                   })
                 );
-              }),
-              new Promise<SequenceOcrResult>((resolve) =>
-                setTimeout(
-                  () =>
-                    resolve({
-                      success: false,
-                      words: [],
-                      reason: 'Mnemonic OCR timed out',
-                    }),
-                  SEQUENCE_OCR_TIMEOUT_MS
-                )
-              ),
-            ]);
+              });
 
             // OCR 引擎瞬时挂起/超时时稍等重拍，避免整条序列因一次抖动而失败。
             // 注意：两段截图的第一页(allowPartial)正常就返回 success=false，只要读到了词
@@ -1111,10 +1352,28 @@ function ControlPanel() {
             const isOcrRetryNeeded = (res: SequenceOcrResult): boolean =>
               !res.success && !(allowPartialCapture && res.words.length > 0);
             let ocrResult = await runMnemonicOcrOnce();
-            for (let retry = 1; retry <= 2 && isOcrRetryNeeded(ocrResult); retry++) {
+            for (
+              let retry = 1;
+              retry <= 2 && isOcrRetryNeeded(ocrResult) && !autoOperationCancelledRef.current;
+              retry++
+            ) {
               addLog('OCR', `助记词OCR失败(${ocrResult.reason || 'unknown'})，重试 ${retry}/2...`);
-              await delay(2000);
+              await delay(1500);
+              if (autoOperationCancelledRef.current) break;
               ocrResult = await runMnemonicOcrOnce();
+            }
+
+            if (autoOperationCancelledRef.current) {
+              addLog('自动', '操作已取消');
+              return {
+                success: false,
+                message: `Sequence "${sequence.name}" stopped by user during OCR capture`,
+                sequenceId: targetId,
+                sequenceName: sequence.name,
+                deviceTestSetId,
+                stepsCompleted,
+                totalSteps: steps.length,
+              };
             }
 
             latestCapturedWords = Array.isArray(ocrResult.words) ? ocrResult.words : [];
@@ -1142,8 +1401,59 @@ function ControlPanel() {
             await executeSwipeStep(step, send, delay, stepConfig);
             addLog('自动', `${step.label} (${step.x},${step.y}) → (${step.swipeTo.x},${step.swipeTo.y})`);
           } else {
-            await executeClickStep(step, send, delay, stepConfig);
-            addLog('自动', `${step.label} (${step.x},${step.y})`);
+            let clickStep = step;
+            if (step.clickText) {
+              const scan = await scanScreenViaCamera(deviceTestSetId, { waitStable: false });
+              const matched = scan?.success ? matchTargetTextBox(scan.boxes, step.clickText) : null;
+              if (matched?.box.armCoord) {
+                clickStep = {
+                  ...step,
+                  x: matched.box.armCoord.x,
+                  y: matched.box.armCoord.y,
+                };
+                addLog(
+                  'OCR',
+                  `${step.label} - 通过 OCR 定位 "${matched.box.text}" -> 标定坐标 (${clickStep.x},${clickStep.y})`
+                );
+              } else if (matched) {
+                addLog(
+                  'OCR',
+                  `${step.label} - 识别到 "${matched.box.text}" 但未标定，回退默认坐标 (${step.x},${step.y})`
+                );
+              }
+            }
+
+            await executeClickStep(clickStep, send, delay, stepConfig);
+            addLog('自动', `${step.label} (${clickStep.x},${clickStep.y})`);
+
+            if (step.expectedAfterText || step.verifyScreenChanged) {
+              await waitForStableViaCamera({ minDelayMs: 350, maxWaitMs: 2000 });
+              const afterScan = await scanScreenViaCamera(deviceTestSetId, { waitStable: false });
+              if (afterScan?.success && step.expectedAfterText) {
+                const hitExpected = matchTargetTextBox(afterScan.boxes, step.expectedAfterText);
+                if (!hitExpected && afterScan.analysis.isErrorOrUnexpected && afterScan.analysis.suggestedBackAction?.armCoord) {
+                  const backCoord = afterScan.analysis.suggestedBackAction.armCoord;
+                  addLog(
+                    '自愈',
+                    `${step.label} 疑似误触进入"${afterScan.analysis.summary}"，自动执行"${afterScan.analysis.suggestedBackAction.label}" (${backCoord.x},${backCoord.y}) 返回并重试...`
+                  );
+                  await executeClickStep(
+                    {
+                      label: afterScan.analysis.suggestedBackAction.label,
+                      x: backCoord.x,
+                      y: backCoord.y,
+                      depth: step.depth,
+                    },
+                    send,
+                    delay,
+                    stepConfig
+                  );
+                  await waitForStableViaCamera({ minDelayMs: 450, maxWaitMs: 2200 });
+                  await executeClickStep(clickStep, send, delay, stepConfig);
+                  addLog('自愈', `${step.label} 返回后已重新点击 (${clickStep.x},${clickStep.y})`);
+                }
+              }
+            }
           }
 
           stepsCompleted += 1;
@@ -1212,20 +1522,35 @@ function ControlPanel() {
           totalSteps: steps.length,
         };
       } finally {
+        isAutoRunningRef.current = false;
         setState((prev) => ({
           ...prev,
           isAutoRunning: false,
           autoProgress: 0,
           autoTotalSteps: 0,
           activeOperationKey: '',
+          ...(lastArmX !== undefined ? { currentX: lastArmX } : {}),
+          ...(lastArmY !== undefined ? { currentY: lastArmY } : {}),
         }));
+        if ((lastArmX !== undefined || lastArmY !== undefined) && window.electronAPI?.syncArmState) {
+          const latest = stateRef.current;
+          void window.electronAPI.syncArmState({
+            isConnected: armContext.isConnected,
+            resourceHandle: armContext.resourceHandle,
+            serverIP: armContext.serverIP,
+            comPort: latest.comPort,
+            currentX: lastArmX ?? latest.currentX,
+            currentY: lastArmY ?? latest.currentY,
+            zDepth: latest.zDepth,
+          });
+        }
       }
     },
-    [addLog, resolveSequenceStepsForUi, sendCommandToServer]
+    [addLog, resolveSequenceStepsForUi, scanScreenViaCamera, sendCommandToServer, waitForStableViaCamera]
   );
 
   const handleAutoOperation = useCallback(async (sequenceId?: string) => {
-    if (state.isLoading || !state.isConnected || !state.isReady || state.isAutoRunning) return;
+    if (isAutoRunningRef.current || state.isLoading || !state.isConnected || !state.isReady || state.isAutoRunning) return;
 
     const targetId = sequenceId || state.selectedSequenceId;
     await runSequenceExecution(
@@ -1257,7 +1582,7 @@ function ControlPanel() {
 
     return window.electronAPI.onMcpExecuteSequenceRequest(async (payload) => {
       const requestedDeviceTestSet = normalizeDeviceTestSetId(payload.deviceTestSetId);
-      if (state.isAutoRunning) {
+      if (isAutoRunningRef.current) {
         window.electronAPI?.sendMcpExecuteSequenceResponse?.({
           success: false,
           message: 'Renderer sequence execution is already running',
@@ -1265,7 +1590,7 @@ function ControlPanel() {
           deviceTestSetId: requestedDeviceTestSet,
           stepsCompleted: 0,
           totalSteps: 0,
-        });
+        }, payload.requestId);
         return;
       }
 
@@ -1274,9 +1599,9 @@ function ControlPanel() {
         payload.armState,
         requestedDeviceTestSet
       );
-      window.electronAPI?.sendMcpExecuteSequenceResponse?.(result);
+      window.electronAPI?.sendMcpExecuteSequenceResponse?.(result, payload.requestId);
     });
-  }, [runSequenceExecution, state.isAutoRunning]);
+  }, [runSequenceExecution]);
 
   const handleAutomationPresetRun = useCallback(async (
     suite: Exclude<AutomationPresetSuite, 'deviceSettings'>,

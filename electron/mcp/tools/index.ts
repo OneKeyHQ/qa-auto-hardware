@@ -15,6 +15,9 @@ export type { ArmMoveInput, ArmMoveOutput } from './armMove';
 export { armClickSchema, executeArmClick } from './armClick';
 export type { ArmClickInput, ArmClickOutput } from './armClick';
 
+export { armBatchTapSchema, executeArmBatchTap } from './armBatchTap';
+export type { ArmBatchTapInput, ArmBatchTapOutput } from './armBatchTap';
+
 export { captureFrameSchema, executeCaptureFrame } from './captureFrame';
 export type { CaptureFrameInput, CaptureFrameOutput } from './captureFrame';
 
@@ -49,3 +52,22 @@ export type { MnemonicStoreInput, MnemonicStoreOutput } from './mnemonicStore';
 
 export { mnemonicVerifySchema, executeMnemonicVerify } from './mnemonicVerify';
 export type { MnemonicVerifyInput, MnemonicVerifyOutput } from './mnemonicVerify';
+
+// Real-time visual OCR & closed-loop navigation tools
+export { ocrScanSchema, executeOcrScan } from './ocrScan';
+export type { OcrScanInput, OcrScanOutput } from './ocrScan';
+
+export { waitForTextSchema, executeWaitForText } from './waitForText';
+export type { WaitForTextInput, WaitForTextOutput } from './waitForText';
+
+export { clickTextSchema, executeClickText } from './clickText';
+export type { ClickTextInput, ClickTextOutput } from './clickText';
+
+export { navigateBackSchema, executeNavigateBack } from './navigateBack';
+export type { NavigateBackInput, NavigateBackOutput } from './navigateBack';
+
+export { autoAlignViewSchema, executeAutoAlignView } from './autoAlignView';
+export type { AutoAlignViewInput, AutoAlignViewOutput } from './autoAlignView';
+
+export { calibrateHomographySchema, executeCalibrateHomography } from './calibrateHomography';
+export type { CalibrateHomographyInput, CalibrateHomographyOutput } from './calibrateHomography';

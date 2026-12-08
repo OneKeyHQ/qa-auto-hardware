@@ -16,8 +16,25 @@ import {
   MNEMONIC_SCENE,
   VERIFY_NUMBER_SCENE,
   VERIFY_OPTIONS_SCENE,
+  waitForFrameStability,
+  fitHomographyCalibration,
+  mapFramePixelToArm,
+  loadHomographyCalibration,
+  saveHomographyCalibration,
+  clearHomographyCalibration,
+  enrichOcrBoxes,
+  classifyScreen,
+  locateVerifyOptionsBySlotY,
   type OcrSceneConfig,
   type ROI,
+  type FrameStabilityOptions,
+  type FrameStabilityResult,
+  type OcrBoxItem,
+  type ScreenAnalysis,
+  type HomographyCalibration,
+  type CalibrationPointPair,
+  type SlottedVerifyOption,
+  type Point2D,
 } from '../ocr';
 import './CameraPanel.css';
 
@@ -31,8 +48,8 @@ const ENABLE_CHECKSUM_GUIDED_AUTOCORRECT = false;
 const RAW_MNEMONIC_OCR_DEBUG_ONLY = false;
 const OCR_BACKEND: 'tesseract' | 'paddleocr_en' = 'paddleocr_en';
 const BASE_OCR_CHAR_WHITELIST = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.# ';
-const OCR_CAPTURE_SETTLE_DELAY_MS = 800;
-const OCR_CAPTURE_SETTLE_FRAMES = 3;
+const OCR_CAPTURE_SETTLE_DELAY_MS = 250;
+const OCR_CAPTURE_SETTLE_FRAMES = 2;
 const OCR_PSM = {
   SINGLE_COLUMN: 4,
   SINGLE_BLOCK: 6,
@@ -135,6 +152,7 @@ interface StoredMnemonic {
 }
 
 interface OcrTriggerOptions {
+  requestId?: string;
   expectedWordCount?: number;
   mergeWithStored?: boolean;
   allowPartial?: boolean;
@@ -144,9 +162,42 @@ interface OcrTriggerOptions {
 }
 
 interface VerifyOcrTriggerOptions {
+  requestId?: string;
   numberSceneConfig?: SequenceOcrSceneConfig;
   optionsSceneConfig?: SequenceOcrSceneConfig;
   deviceTestSetId?: PreferredDeviceTestSetId;
+}
+
+interface ScreenScanTriggerOptions {
+  requestId?: string;
+  deviceTestSetId?: PreferredDeviceTestSetId;
+  waitStable?: boolean;
+  minDelayMs?: number;
+  maxWaitMs?: number;
+}
+
+interface ScreenScanResponse {
+  success: boolean;
+  text: string;
+  confidence: number;
+  elapsedMs: number;
+  frameWidth: number;
+  frameHeight: number;
+  boxes: OcrBoxItem[];
+  analysis: ScreenAnalysis;
+  calibrated: boolean;
+  calibrationRmsMm?: number;
+  stability?: FrameStabilityResult;
+  reason?: string;
+}
+
+interface LiveScanSnapshot {
+  boxes: OcrBoxItem[];
+  analysis: ScreenAnalysis;
+  frameWidth: number;
+  frameHeight: number;
+  elapsedMs: number;
+  confidence: number;
 }
 
 type VideoWithFrameCallback = HTMLVideoElement & {
@@ -170,14 +221,15 @@ function getDeviceOcrScenes(deviceTestSetId?: PreferredDeviceTestSetId | string 
 }
 
 function getDeviceRecVariantCount(
-  layoutHint?: 'mnemonic' | 'verify-options' | 'verify-number' | 'generic',
+  layoutHint?: 'mnemonic' | 'verify-options' | 'verify-number' | 'generic' | 'screen-scan',
   deviceTestSetId?: PreferredDeviceTestSetId | string | null
 ): number | undefined {
-  // Neo 与 Pro2 屏幕/OCR 一致，rec variant 行为相同
+  // Neo 与 Pro2 屏幕/OCR 一致；后端采用“首轮 1 变体批量 + 可疑词框按需精校”，
+  // 这里仅传递可疑框精校的变体上限。
   const device = normalizePreferredDeviceTestSet(deviceTestSetId ?? getStoredDeviceTestSet());
   return (device === 'pro2' || device === 'neo')
     && (layoutHint === 'mnemonic' || layoutHint === 'verify-options')
-    ? 4
+    ? 3
     : undefined;
 }
 
@@ -245,9 +297,13 @@ async function waitForVideoToSettle(
   delayMs: number = OCR_CAPTURE_SETTLE_DELAY_MS,
   frameCount: number = OCR_CAPTURE_SETTLE_FRAMES
 ): Promise<void> {
-  if (delayMs > 0) {
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
-  }
+  await waitForFrameStability(video, {
+    minDelayMs: Math.max(120, delayMs),
+    maxWaitMs: Math.max(delayMs + 1400, 2200),
+    pollIntervalMs: 90,
+    diffThreshold: 2.2,
+    requiredStableCount: 2,
+  });
   for (let i = 0; i < frameCount; i++) {
     await waitForNextVideoFrame(video);
   }
@@ -791,17 +847,24 @@ function scaleRoiToFrame(roi: ROI, frameWidth: number, frameHeight: number): ROI
 }
 
 /**
- * Builds ROI crop + scaled OCR input image from a rotated source frame.
+ * Builds ROI crop + optional scaled OCR input image from a rotated source frame.
+ * When skipUpscale is true (direct Paddle/ONNX path), avoids expensive 5x canvas scaling
+ * and redundant JPEG encoding.
  */
 function buildPreOcrCanvasFromFrame(
   sourceCanvas: HTMLCanvasElement,
   ocrCanvas: HTMLCanvasElement,
-  sceneConfig: OcrSceneConfig
+  sceneConfig: OcrSceneConfig,
+  skipUpscale: boolean = false
 ): { imageDataUrl: string; preOcrImageDataUrl: string; cropCanvas: HTMLCanvasElement } | null {
   const cropCanvas = cropToROI(
     sourceCanvas,
     scaleRoiToFrame(sceneConfig.roi, sourceCanvas.width, sourceCanvas.height)
   );
+  const imageDataUrl = cropCanvas.toDataURL('image/jpeg', OCR_JPEG_QUALITY);
+  if (skipUpscale) {
+    return { imageDataUrl, preOcrImageDataUrl: imageDataUrl, cropCanvas };
+  }
   const scaledCanvas = scaleCanvas(cropCanvas, sceneConfig.scale, sceneConfig.useNearestNeighbor);
   const ocrCtx = ocrCanvas.getContext('2d');
   if (!ocrCtx) return null;
@@ -809,7 +872,6 @@ function buildPreOcrCanvasFromFrame(
   ocrCanvas.height = scaledCanvas.height;
   ocrCtx.clearRect(0, 0, ocrCanvas.width, ocrCanvas.height);
   ocrCtx.drawImage(scaledCanvas, 0, 0);
-  const imageDataUrl = cropCanvas.toDataURL('image/jpeg', OCR_JPEG_QUALITY);
   const preOcrImageDataUrl = ocrCanvas.toDataURL('image/jpeg', OCR_JPEG_QUALITY);
   return { imageDataUrl, preOcrImageDataUrl, cropCanvas };
 }
@@ -821,10 +883,11 @@ function buildPreOcrCanvasFromVideo(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
   ocrCanvas: HTMLCanvasElement,
-  sceneConfig: OcrSceneConfig
+  sceneConfig: OcrSceneConfig,
+  skipUpscale: boolean = false
 ): { imageDataUrl: string; preOcrImageDataUrl: string; cropCanvas: HTMLCanvasElement } | null {
   rotateVideoFrameToCanvas(video, canvas);
-  return buildPreOcrCanvasFromFrame(canvas, ocrCanvas, sceneConfig);
+  return buildPreOcrCanvasFromFrame(canvas, ocrCanvas, sceneConfig, skipUpscale);
 }
 
 /**
@@ -833,10 +896,18 @@ function buildPreOcrCanvasFromVideo(
  * and the image only travels over local IPC. Downscales oversized images with
  * smoothing to avoid nearest-neighbor pixel dropping.
  */
-function buildPaddleInputDataUrl(sourceCanvas: HTMLCanvasElement): string {
+function buildPaddleInputWithScale(sourceCanvas: HTMLCanvasElement): {
+  dataUrl: string;
+  scaleX: number;
+  scaleY: number;
+} {
   const currentMaxSide = Math.max(sourceCanvas.width, sourceCanvas.height);
   if (currentMaxSide <= PADDLE_MAX_IMAGE_SIDE) {
-    return sourceCanvas.toDataURL('image/png');
+    return {
+      dataUrl: sourceCanvas.toDataURL('image/png'),
+      scaleX: 1,
+      scaleY: 1,
+    };
   }
 
   const ratio = PADDLE_MAX_IMAGE_SIDE / currentMaxSide;
@@ -847,13 +918,25 @@ function buildPaddleInputDataUrl(sourceCanvas: HTMLCanvasElement): string {
   resized.height = targetHeight;
   const ctx = resized.getContext('2d');
   if (!ctx) {
-    return sourceCanvas.toDataURL('image/png');
+    return {
+      dataUrl: sourceCanvas.toDataURL('image/png'),
+      scaleX: 1,
+      scaleY: 1,
+    };
   }
 
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(sourceCanvas, 0, 0, targetWidth, targetHeight);
-  return resized.toDataURL('image/png');
+  return {
+    dataUrl: resized.toDataURL('image/png'),
+    scaleX: sourceCanvas.width / targetWidth,
+    scaleY: sourceCanvas.height / targetHeight,
+  };
+}
+
+function buildPaddleInputDataUrl(sourceCanvas: HTMLCanvasElement): string {
+  return buildPaddleInputWithScale(sourceCanvas).dataUrl;
 }
 
 /**
@@ -1026,15 +1109,24 @@ function CameraPanel() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const ocrCanvasRef = useRef<HTMLCanvasElement>(null);
+  const hudCanvasRef = useRef<HTMLCanvasElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [devices, setDevices] = useState<VideoDevice[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [showCrosshair, setShowCrosshair] = useState(false);
   const [showGrid, setShowGrid] = useState(false);
+  const [showLiveHud, setShowLiveHud] = useState(false);
   const [isOcrProcessing, setIsOcrProcessing] = useState(false);
+  const isOcrProcessingRef = useRef(false);
+  const setOcrBusy = useCallback((busy: boolean) => {
+    isOcrProcessingRef.current = busy;
+    setIsOcrProcessing(busy);
+  }, []);
   const [ocrResult, setOcrResult] = useState<OcrResult | null>(null);
   const [storedMnemonic, setStoredMnemonic] = useState<StoredMnemonic | null>(null);
+  const storedMnemonicRef = useRef<StoredMnemonic | null>(null);
   const [fullFrameImageUrl, setFullFrameImageUrl] = useState<string | null>(null);
   const [capturedImageUrl, setCapturedImageUrl] = useState<string | null>(null);
   const [preOcrImageUrl, setPreOcrImageUrl] = useState<string | null>(null);
@@ -1042,6 +1134,84 @@ function CameraPanel() {
   const [numberPreOcrImageUrl, setNumberPreOcrImageUrl] = useState<string | null>(null);
   const ocrWorkerRef = useRef<Worker | null>(null);
   const latestMnemonicPreOcrImageRef = useRef<string | null>(null);
+
+  // Live arm state & per-device Homography calibration for HUD + visual closed-loop
+  const [armDisplayState, setArmDisplayState] = useState<{
+    isConnected: boolean;
+    currentX: number;
+    currentY: number;
+    zDepth: number;
+  }>({ isConnected: false, currentX: 0, currentY: 0, zDepth: 12 });
+  const armDisplayRef = useRef(armDisplayState);
+  armDisplayRef.current = armDisplayState;
+
+  const [activeDeviceId, setActiveDeviceId] = useState<PreferredDeviceTestSetId>(() =>
+    getStoredDeviceTestSet()
+  );
+  const [calibration, setCalibration] = useState<HomographyCalibration | null>(() =>
+    loadHomographyCalibration(getStoredDeviceTestSet())
+  );
+  const calibrationRef = useRef<HomographyCalibration | null>(calibration);
+  calibrationRef.current = calibration;
+
+  const [liveScan, setLiveScan] = useState<LiveScanSnapshot | null>(null);
+  const [hoverInfo, setHoverInfo] = useState<{ refPixel: Point2D; armCoord: Point2D | null } | null>(null);
+
+  // 4-point Homography calibration UI state
+  const [isCalibrating, setIsCalibrating] = useState(false);
+  const [calibrationPairs, setCalibrationPairs] = useState<CalibrationPointPair[]>([]);
+  const [calArmX, setCalArmX] = useState<string>('0');
+  const [calArmY, setCalArmY] = useState<string>('0');
+  const [calPreviewRms, setCalPreviewRms] = useState<number | null>(null);
+  const [calError, setCalError] = useState<string | null>(null);
+
+  // Keep arm coordinates synchronized from main process (UI & MCP moves alike)
+  useEffect(() => {
+    if (!window.electronAPI?.onArmStateChanged) return undefined;
+    return window.electronAPI.onArmStateChanged((armState) => {
+      setArmDisplayState((prev) => {
+        if (
+          prev.isConnected === armState.isConnected
+          && prev.currentX === armState.currentX
+          && prev.currentY === armState.currentY
+          && prev.zDepth === armState.zDepth
+        ) {
+          return prev;
+        }
+        return {
+          isConnected: armState.isConnected,
+          currentX: armState.currentX,
+          currentY: armState.currentY,
+          zDepth: armState.zDepth,
+        };
+      });
+    });
+  }, []);
+
+  // Auto-sync calibration input X/Y when arm moves while calibration panel is open
+  useEffect(() => {
+    if (isCalibrating && armDisplayState.isConnected) {
+      setCalArmX(String(armDisplayState.currentX));
+      setCalArmY(String(armDisplayState.currentY));
+    }
+  }, [isCalibrating, armDisplayState.isConnected, armDisplayState.currentX, armDisplayState.currentY]);
+
+  // Reload per-device homography when device selection changes in ControlPanel
+  useEffect(() => {
+    const syncDeviceCalibration = (device?: PreferredDeviceTestSetId) => {
+      const nextDevice = normalizePreferredDeviceTestSet(device ?? getStoredDeviceTestSet());
+      setActiveDeviceId(nextDevice);
+      const loaded = loadHomographyCalibration(nextDevice);
+      calibrationRef.current = loaded;
+      setCalibration(loaded);
+    };
+    const handleDeviceChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ deviceTestSetId?: PreferredDeviceTestSetId }>).detail;
+      syncDeviceCalibration(detail?.deviceTestSetId);
+    };
+    window.addEventListener('qa-auto-hw:device-changed', handleDeviceChanged);
+    return () => window.removeEventListener('qa-auto-hw:device-changed', handleDeviceChanged);
+  }, []);
 
   const saveStoredMnemonic = useCallback((words: string[], confidences?: number[]) => {
     const normalizedConfidences = Array.isArray(confidences) && confidences.length === words.length
@@ -1051,6 +1221,7 @@ function CameraPanel() {
       })
       : undefined;
     const payload: StoredMnemonic = { words, confidences: normalizedConfidences, timestamp: new Date() };
+    storedMnemonicRef.current = payload;
     setStoredMnemonic(payload);
     try {
       localStorage.setItem(
@@ -1067,6 +1238,7 @@ function CameraPanel() {
   }, []);
 
   const clearStoredMnemonic = useCallback(() => {
+    storedMnemonicRef.current = null;
     setStoredMnemonic(null);
     try {
       localStorage.removeItem(STORED_MNEMONIC_KEY);
@@ -1089,7 +1261,9 @@ function CameraPanel() {
         : undefined;
       const timestamp =
         typeof parsed.timestamp === 'string' ? new Date(parsed.timestamp) : new Date();
-      setStoredMnemonic({ words, confidences, timestamp });
+      const restored: StoredMnemonic = { words, confidences, timestamp };
+      storedMnemonicRef.current = restored;
+      setStoredMnemonic(restored);
     } catch (err) {
       console.warn('Failed to restore mnemonic from local storage:', err);
     }
@@ -1148,7 +1322,7 @@ function CameraPanel() {
   /** Maximum retry attempts for OCR */
   const MAX_OCR_RETRIES = 3;
   /** Delay between retries in milliseconds */
-  const OCR_RETRY_DELAY = 500;
+  const OCR_RETRY_DELAY = 250;
 
   /**
    * Initializes the Tesseract OCR worker if not already done.
@@ -1211,7 +1385,7 @@ function CameraPanel() {
       onImageForOcr?: (dataUrl: string) => void;
       frameCanvas?: HTMLCanvasElement;
       ocrParams?: OcrParams;
-      layoutHint?: 'mnemonic' | 'verify-options' | 'verify-number' | 'generic';
+      layoutHint?: 'mnemonic' | 'verify-options' | 'verify-number' | 'generic' | 'screen-scan';
       forceTesseract?: boolean;
       expectedWordCount?: number;
       deviceTestSetId?: PreferredDeviceTestSetId;
@@ -1226,16 +1400,18 @@ function CameraPanel() {
       return null;
     }
 
+    const usePaddle = !options?.forceTesseract
+      && OCR_BACKEND === 'paddleocr_en'
+      && !!window.electronAPI?.paddleOcrEnRecognize;
+
     const built = options?.frameCanvas
-      ? buildPreOcrCanvasFromFrame(options.frameCanvas, ocrCanvas, sceneConfig)
-      : buildPreOcrCanvasFromVideo(video, canvas, ocrCanvas, sceneConfig);
+      ? buildPreOcrCanvasFromFrame(options.frameCanvas, ocrCanvas, sceneConfig, usePaddle)
+      : buildPreOcrCanvasFromVideo(video, canvas, ocrCanvas, sceneConfig, usePaddle);
     if (!built) return null;
     const { imageDataUrl, preOcrImageDataUrl } = built;
-    // Paddle gets the raw ROI crop: the 5x upscale only helps Tesseract, and
-    // upscale -> downscale round trips plus JPEG re-encoding degrade the input.
-    const ocrInputDataUrl = OCR_BACKEND === 'paddleocr_en'
-      ? buildPaddleInputDataUrl(built.cropCanvas)
-      : preOcrImageDataUrl;
+    // Paddle gets the raw ROI crop directly without 5x upscaling.
+    const paddleInput = usePaddle ? buildPaddleInputWithScale(built.cropCanvas) : null;
+    const ocrInputDataUrl = paddleInput ? paddleInput.dataUrl : preOcrImageDataUrl;
 
     const inferredLayoutHint = (() => {
       if (options?.layoutHint) return options.layoutHint;
@@ -1259,7 +1435,7 @@ function CameraPanel() {
     }
     options?.onImageForOcr?.(ocrInputDataUrl);
 
-    if (!options?.forceTesseract && OCR_BACKEND === 'paddleocr_en' && window.electronAPI?.paddleOcrEnRecognize) {
+    if (usePaddle && window.electronAPI?.paddleOcrEnRecognize) {
       const paddle = await window.electronAPI.paddleOcrEnRecognize(
         ocrInputDataUrl,
         inferredLayoutHint,
@@ -1268,12 +1444,24 @@ function CameraPanel() {
         options?.wordlistHint
       );
       const fallbackConfidence = Number.isFinite(paddle.confidence) ? paddle.confidence : 0;
+      const sx = paddleInput?.scaleX ?? 1;
+      const sy = paddleInput?.scaleY ?? 1;
+      const boxWords: OcrWord[] = Array.isArray(paddle.boxes) && paddle.boxes.length > 0
+        ? paddle.boxes.map((box) => ({
+          text: box.text,
+          confidence: Number.isFinite(box.confidence) ? box.confidence : fallbackConfidence,
+          x: Math.round(box.x * sx),
+          y: Math.round(box.y * sy),
+          w: Math.round(box.w * sx),
+          h: Math.round(box.h * sy),
+        }))
+        : buildFallbackWordsFromText(paddle.text || '', fallbackConfidence);
       return {
         rawText: paddle.text || '',
         confidence: fallbackConfidence,
         imageDataUrl,
         preOcrImageDataUrl: ocrInputDataUrl,
-        words: buildFallbackWordsFromText(paddle.text || '', fallbackConfidence),
+        words: boxWords,
       };
     }
 
@@ -1318,6 +1506,109 @@ function CameraPanel() {
   }, [ensureOcrWorker]);
 
   /**
+   * Runs a real-time full-screen OCR scan with box localization, homography arm
+   * mapping, page state classification, and automatic back-navigation planning.
+   */
+  const runFullScreenScan = useCallback(async (
+    options?: Omit<ScreenScanTriggerOptions, 'requestId'>
+  ): Promise<ScreenScanResponse> => {
+    const device = normalizePreferredDeviceTestSet(
+      options?.deviceTestSetId ?? getStoredDeviceTestSet()
+    );
+    const activeCalibration =
+      calibrationRef.current?.deviceTestSetId === device
+        ? calibrationRef.current
+        : loadHomographyCalibration(device);
+
+    const emptyFail = (reason: string): ScreenScanResponse => ({
+      success: false,
+      text: '',
+      confidence: 0,
+      elapsedMs: 0,
+      frameWidth: 0,
+      frameHeight: 0,
+      boxes: [],
+      analysis: classifyScreen([], 0, 0, activeCalibration, device),
+      calibrated: !!activeCalibration,
+      calibrationRmsMm: activeCalibration?.rmsErrorMm,
+      reason,
+    });
+
+    const video = videoRef.current;
+    if (!video || video.readyState < 2) {
+      return emptyFail('Camera video stream is not ready');
+    }
+    if (!window.electronAPI?.paddleOcrEnRecognize) {
+      return emptyFail('PaddleOCR IPC bridge is unavailable');
+    }
+
+    try {
+      let stability: FrameStabilityResult | undefined;
+      if (options?.waitStable) {
+        stability = await waitForFrameStability(video, {
+          minDelayMs: options.minDelayMs ?? 180,
+          maxWaitMs: options.maxWaitMs ?? 2400,
+        });
+      }
+
+      const startedAt = performance.now();
+      const frameCanvas = captureRotatedFrameCanvas(video);
+      const { dataUrl, scaleX, scaleY } = buildPaddleInputWithScale(frameCanvas);
+      const paddle = await window.electronAPI.paddleOcrEnRecognize(dataUrl, 'screen-scan');
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      const fallbackConfidence = Number.isFinite(paddle.confidence) ? paddle.confidence : 0;
+
+      const rawBoxes = (Array.isArray(paddle.boxes) ? paddle.boxes : []).map((box) => ({
+        text: box.text,
+        confidence: Number.isFinite(box.confidence) ? box.confidence : fallbackConfidence,
+        x: Math.round(box.x * scaleX),
+        y: Math.round(box.y * scaleY),
+        w: Math.round(box.w * scaleX),
+        h: Math.round(box.h * scaleY),
+      }));
+
+      const boxes = enrichOcrBoxes(
+        rawBoxes,
+        frameCanvas.width,
+        frameCanvas.height,
+        activeCalibration
+      );
+      const analysis = classifyScreen(
+        boxes,
+        frameCanvas.width,
+        frameCanvas.height,
+        activeCalibration,
+        device
+      );
+
+      setLiveScan({
+        boxes,
+        analysis,
+        frameWidth: frameCanvas.width,
+        frameHeight: frameCanvas.height,
+        elapsedMs,
+        confidence: fallbackConfidence,
+      });
+
+      return {
+        success: true,
+        text: paddle.text || boxes.map((b) => b.text).join('\n'),
+        confidence: fallbackConfidence,
+        elapsedMs,
+        frameWidth: frameCanvas.width,
+        frameHeight: frameCanvas.height,
+        boxes,
+        analysis,
+        calibrated: !!activeCalibration,
+        calibrationRmsMm: activeCalibration?.rmsErrorMm,
+        stability,
+      };
+    } catch (err) {
+      return emptyFail(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  /**
    * Captures a frame, crops to the number region, and runs OCR optimized for detecting
    * a single number 1-N (used for verification page "#N" detection, N=12/18/24).
    * Uses scene-config upscaling and digits-only OCR parameters for maximum accuracy.
@@ -1332,7 +1623,9 @@ function CameraPanel() {
     const maxIndex = Math.max(1, Math.min(33, Math.floor(options?.maxIndex ?? 12)));
     const baseScene = options?.sceneConfig ?? VERIFY_NUMBER_SCENE;
     const fallbackScenes: OcrSceneConfig[] = [
-      // Tight first-line crop (often improves "#N" visibility).
+      // Try calibrated baseScene first so high-confidence reads exit immediately in 1 pass.
+      baseScene,
+      // Tight first-line crop (often improves "#N" visibility when baseScene misses).
       {
         ...baseScene,
         roi: {
@@ -1354,7 +1647,6 @@ function CameraPanel() {
         },
         scale: 8,
       },
-      baseScene,
       {
         ...baseScene,
         roi: {
@@ -1472,14 +1764,20 @@ function CameraPanel() {
       );
 
       if (detectedNumber !== -1) {
+        const candidateScore = scoreNumberCandidate(rawText, detectedNumber, confidence);
         detectedCandidates.push({
           number: detectedNumber,
           rawText,
           confidence,
           imageDataUrl: result.imageDataUrl,
           preOcrImageDataUrl: result.preOcrImageDataUrl,
-          score: scoreNumberCandidate(rawText, detectedNumber, confidence),
+          score: candidateScore,
         });
+        // Early exit on explicit "#N" / "word #N" high-confidence hit to avoid 4 wasted det+rec passes.
+        const hasExplicitTag = new RegExp(`([#＃]|word|单词)\\s*[#＃]?\\s*${detectedNumber}\\b`, 'i').test(rawText);
+        if ((hasExplicitTag && confidence >= 75) || confidence >= 92) {
+          break;
+        }
       }
     }
 
@@ -1569,11 +1867,21 @@ function CameraPanel() {
   }): Promise<{
     rawText: string;
     rawOptions: string[];
+    slottedOptions: SlottedVerifyOption[];
+    optionsRoi: ROI;
+    frameWidth: number;
+    frameHeight: number;
     confidence: number;
     imageDataUrl: string;
     preOcrImageDataUrl: string;
   } | null> => {
     const baseScene = options?.sceneConfig ?? VERIFY_OPTIONS_SCENE;
+    const wordlistHint = options?.wordlistHint ?? 'bip39';
+    const activeWordlist = wordlistHint === 'slip39' ? slip39English : bip39English;
+    const isWordlistWord = (w: string) => activeWordlist.includes(w);
+    const frameWidth = options?.frameCanvas?.width ?? canvasRef.current?.width ?? ROI_REFERENCE_FRAME.width;
+    const frameHeight = options?.frameCanvas?.height ?? canvasRef.current?.height ?? ROI_REFERENCE_FRAME.height;
+
     const fallbackScenes: OcrSceneConfig[] = [
       baseScene,
       {
@@ -1600,6 +1908,8 @@ function CameraPanel() {
     let bestAttempt: {
       rawText: string;
       rawOptions: string[];
+      slottedOptions: SlottedVerifyOption[];
+      optionsRoi: ROI;
       confidence: number;
       imageDataUrl: string;
       preOcrImageDataUrl: string;
@@ -1612,15 +1922,22 @@ function CameraPanel() {
         frameCanvas: options?.frameCanvas,
         layoutHint: 'verify-options',
         deviceTestSetId: options?.deviceTestSetId,
-        wordlistHint: options?.wordlistHint,
+        wordlistHint,
       });
       if (!result) continue;
 
-      const rawOptions = extractVerifyOptionWords(result.rawText, 3, options?.wordlistHint ?? 'bip39');
-      let score = rawOptions.length * 120 + result.confidence;
+      const scaledRoi = scaleRoiToFrame(scene.roi, frameWidth, frameHeight);
+      const slottedOptions = locateVerifyOptionsBySlotY(
+        result.words,
+        scaledRoi.height,
+        isWordlistWord
+      );
+      const rawOptions = extractVerifyOptionWords(result.rawText, 3, wordlistHint);
+      let score = rawOptions.length * 120 + slottedOptions.length * 40 + result.confidence;
       const targetWord = options?.targetWord?.toLowerCase().trim();
       if (targetWord) {
-        if (rawOptions.includes(targetWord)) {
+        const slotMatched = slottedOptions.some((s) => s.word === targetWord);
+        if (rawOptions.includes(targetWord) || slotMatched) {
           score += 300;
         } else if (rawOptions.length > 0) {
           const minDist = Math.min(...rawOptions.map((word) => levenshteinDistance(word, targetWord)));
@@ -1633,19 +1950,30 @@ function CameraPanel() {
       }
 
       console.log(
-        `[CameraPanel] Verify options OCR raw="${result.rawText.replace(/\s+/g, ' ').trim()}", options=[${rawOptions.join(', ')}], conf=${result.confidence.toFixed(0)}%, roi=(${scene.roi.x},${scene.roi.y},${scene.roi.width},${scene.roi.height}), score=${score.toFixed(1)}`
+        `[CameraPanel] Verify options OCR raw="${result.rawText.replace(/\s+/g, ' ').trim()}", options=[${rawOptions.join(', ')}], slots=[${slottedOptions.map((s) => `${s.slotIndex}:${s.word}`).join(', ')}], conf=${result.confidence.toFixed(0)}%, roi=(${scene.roi.x},${scene.roi.y},${scene.roi.width},${scene.roi.height}), score=${score.toFixed(1)}`
       );
 
       if (!bestAttempt || score > bestAttempt.score) {
         bestAttempt = {
           rawText: result.rawText,
           rawOptions,
+          slottedOptions,
+          optionsRoi: scaledRoi,
           confidence: result.confidence,
           imageDataUrl: result.imageDataUrl,
           preOcrImageDataUrl: result.preOcrImageDataUrl,
           score,
           scene,
         };
+      }
+
+      // Early exit when we already have 3 valid wordlist options (or >=2 Y-slotted options hitting target).
+      const allValidOptions = rawOptions.length >= 3 && rawOptions.every(isWordlistWord);
+      const matchedTarget = targetWord
+        ? (rawOptions.includes(targetWord) || slottedOptions.some((s) => s.word === targetWord))
+        : result.confidence >= 85;
+      if ((allValidOptions || slottedOptions.length >= 2) && matchedTarget) {
+        break;
       }
     }
 
@@ -1654,6 +1982,10 @@ function CameraPanel() {
     return {
       rawText: bestAttempt.rawText,
       rawOptions: bestAttempt.rawOptions,
+      slottedOptions: bestAttempt.slottedOptions,
+      optionsRoi: bestAttempt.optionsRoi,
+      frameWidth,
+      frameHeight,
       confidence: bestAttempt.confidence,
       imageDataUrl: bestAttempt.imageDataUrl,
       preOcrImageDataUrl: bestAttempt.preOcrImageDataUrl,
@@ -1956,7 +2288,7 @@ function CameraPanel() {
       return;
     }
 
-    setIsOcrProcessing(true);
+    setOcrBusy(true);
     setOcrResult(null);
     setFullFrameImageUrl(null);
     setCapturedImageUrl(null);
@@ -2203,9 +2535,9 @@ function CameraPanel() {
         timestamp: new Date(),
       });
     } finally {
-      setIsOcrProcessing(false);
+      setOcrBusy(false);
     }
-  }, [runOcrOnRegion, runSingleOcr, saveStoredMnemonic, storedMnemonic]);
+  }, [runOcrOnRegion, runSingleOcr, saveStoredMnemonic, setOcrBusy, storedMnemonic]);
 
   // Get list of video devices
   const getVideoDevices = useCallback(async () => {
@@ -2308,29 +2640,32 @@ function CameraPanel() {
       // Get device list (labels available after permission)
       const videoDevices = await getVideoDevices();
 
-      // Find DECXIN camera
-      const decxinDevice = videoDevices.find((device) =>
-        device.label.toUpperCase().includes('DECXIN')
-      );
+      // Prefer dedicated external hardware cameras: DECXIN first, then external USB Camera.
+      const preferredExternalCamera =
+        videoDevices.find((device) => device.label.toUpperCase().includes('DECXIN'))
+        ?? videoDevices.find((device) => {
+          const upper = device.label.toUpperCase();
+          return upper.includes('USB') && upper.includes('CAMERA');
+        });
 
-      // If DECXIN found, switch to it
-      if (decxinDevice) {
-        await startCamera(decxinDevice.deviceId);
+      if (preferredExternalCamera) {
+        await startCamera(preferredExternalCamera.deviceId);
       }
     };
 
     initCamera();
 
     // Set up IPC listener for frame capture requests from MCP Server
-    const unsubscribe = window.electronAPI?.onCaptureFrameRequest?.(() => {
+    const unsubscribe = window.electronAPI?.onCaptureFrameRequest?.((payload) => {
       const frame = captureFrame();
-      window.electronAPI?.sendCaptureFrameResponse?.(frame);
+      window.electronAPI?.sendCaptureFrameResponse?.(frame, payload?.requestId);
     });
 
     // Set up IPC listener for OCR-input image capture (crop + scale only).
-    const unsubPreOcr = window.electronAPI?.onCapturePreOcrRequest?.(() => {
+    const unsubPreOcr = window.electronAPI?.onCapturePreOcrRequest?.((payload) => {
+      const requestId = payload?.requestId;
       if (latestMnemonicPreOcrImageRef.current) {
-        window.electronAPI?.sendCapturePreOcrResponse?.(latestMnemonicPreOcrImageRef.current);
+        window.electronAPI?.sendCapturePreOcrResponse?.(latestMnemonicPreOcrImageRef.current, requestId);
         return;
       }
 
@@ -2338,29 +2673,29 @@ function CameraPanel() {
       const canvas = canvasRef.current;
       const ocrCanvas = ocrCanvasRef.current;
       if (!video || !canvas || !ocrCanvas || video.readyState < 2) {
-        window.electronAPI?.sendCapturePreOcrResponse?.(null);
+        window.electronAPI?.sendCapturePreOcrResponse?.(null, requestId);
         return;
       }
       const sceneConfig = getMnemonicSceneConfig() ?? MNEMONIC_SCENE;
-      const built = buildPreOcrCanvasFromVideo(video, canvas, ocrCanvas, sceneConfig);
+      const usePaddle = OCR_BACKEND === 'paddleocr_en';
+      const built = buildPreOcrCanvasFromVideo(video, canvas, ocrCanvas, sceneConfig, usePaddle);
       if (!built) {
-        window.electronAPI?.sendCapturePreOcrResponse?.(null);
+        window.electronAPI?.sendCapturePreOcrResponse?.(null, requestId);
         return;
       }
-      const dataUrl = OCR_BACKEND === 'paddleocr_en'
+      const dataUrl = usePaddle
         ? buildPaddleInputDataUrl(built.cropCanvas)
         : ocrCanvas.toDataURL('image/jpeg', OCR_JPEG_QUALITY);
-      window.electronAPI?.sendCapturePreOcrResponse?.(dataUrl);
+      window.electronAPI?.sendCapturePreOcrResponse?.(dataUrl, requestId);
     });
 
     const unsubMcpOcr = window.electronAPI?.onMcpOcrRequest?.((payload) => {
+      const requestId = payload?.requestId ?? `mcp-ocr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       let settled = false;
       const handler = (e: Event) => {
         if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        window.removeEventListener('qa-auto-hw:ocr-result', handler);
         const detail = (e as CustomEvent).detail as {
+          requestId?: string;
           success?: boolean;
           words?: string[];
           confidence?: number;
@@ -2369,6 +2704,10 @@ function CameraPanel() {
           bip39Valid?: boolean;
           reason?: string;
         };
+        if (detail?.requestId && detail.requestId !== requestId) return;
+        settled = true;
+        clearTimeout(timeout);
+        window.removeEventListener('qa-auto-hw:ocr-result', handler);
         window.electronAPI?.sendMcpOcrResponse?.({
           success: !!detail?.success,
           words: Array.isArray(detail?.words) ? detail.words : [],
@@ -2382,7 +2721,7 @@ function CameraPanel() {
           bip39Valid:
             typeof detail?.bip39Valid === 'boolean' ? detail.bip39Valid : undefined,
           reason: detail?.reason,
-        });
+        }, payload?.requestId);
       };
       const timeout = setTimeout(() => {
         if (settled) return;
@@ -2393,21 +2732,20 @@ function CameraPanel() {
           words: [],
           confidence: 0,
           reason: 'OCR request timed out',
-        });
+        }, payload?.requestId);
       }, 45000);
 
       window.addEventListener('qa-auto-hw:ocr-result', handler);
-      window.dispatchEvent(new CustomEvent('qa-auto-hw:trigger-ocr', { detail: payload || undefined }));
+      window.dispatchEvent(new CustomEvent('qa-auto-hw:trigger-ocr', { detail: { ...(payload || {}), requestId } }));
     });
 
-    const unsubMcpVerify = window.electronAPI?.onMcpVerifyOcrRequest?.(() => {
+    const unsubMcpVerify = window.electronAPI?.onMcpVerifyOcrRequest?.((payload) => {
+      const requestId = payload?.requestId ?? `mcp-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       let settled = false;
       const handler = (e: Event) => {
         if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        window.removeEventListener('qa-auto-hw:verify-ocr-result', handler);
         const detail = (e as CustomEvent).detail as {
+          requestId?: string;
           success?: boolean;
           optionIndex?: number;
           wordIndex?: number;
@@ -2415,8 +2753,14 @@ function CameraPanel() {
           rawOptions?: string[];
           matchedOptions?: string[];
           mnemonicWords?: string[];
+          numberRawText?: string;
+          clickCoord?: { x: number; y: number };
           reason?: string;
         };
+        if (detail?.requestId && detail.requestId !== requestId) return;
+        settled = true;
+        clearTimeout(timeout);
+        window.removeEventListener('qa-auto-hw:verify-ocr-result', handler);
         window.electronAPI?.sendMcpVerifyOcrResponse?.({
           success: !!detail?.success,
           optionIndex: typeof detail?.optionIndex === 'number' ? detail.optionIndex : -1,
@@ -2425,8 +2769,10 @@ function CameraPanel() {
           rawOptions: Array.isArray(detail?.rawOptions) ? detail.rawOptions : [],
           matchedOptions: Array.isArray(detail?.matchedOptions) ? detail.matchedOptions : [],
           mnemonicWords: Array.isArray(detail?.mnemonicWords) ? detail.mnemonicWords : [],
+          numberRawText: typeof detail?.numberRawText === 'string' ? detail.numberRawText : undefined,
+          clickCoord: detail?.clickCoord,
           reason: detail?.reason,
-        });
+        }, payload?.requestId);
       };
       const timeout = setTimeout(() => {
         if (settled) return;
@@ -2441,11 +2787,63 @@ function CameraPanel() {
           matchedOptions: [],
           mnemonicWords: [],
           reason: 'Verify OCR request timed out',
-        });
+        }, payload?.requestId);
       }, 45000);
 
       window.addEventListener('qa-auto-hw:verify-ocr-result', handler);
-      window.dispatchEvent(new CustomEvent('qa-auto-hw:trigger-verify-ocr'));
+      window.dispatchEvent(new CustomEvent('qa-auto-hw:trigger-verify-ocr', { detail: { requestId } }));
+    });
+
+    const unsubMcpScreenScan = window.electronAPI?.onMcpScreenScanRequest?.((payload) => {
+      void (async () => {
+        const res = await runFullScreenScan({
+          deviceTestSetId: payload?.deviceTestSetId,
+          waitStable: payload?.waitStable,
+          minDelayMs: payload?.minDelayMs,
+          maxWaitMs: payload?.maxWaitMs,
+        });
+        window.electronAPI?.sendMcpScreenScanResponse?.(res, payload?.requestId);
+      })();
+    });
+
+    const unsubMcpWaitStable = window.electronAPI?.onMcpWaitStableRequest?.((payload) => {
+      void (async () => {
+        const video = videoRef.current;
+        if (!video || video.readyState < 2) {
+          window.electronAPI?.sendMcpWaitStableResponse?.(
+            { settled: false, elapsedMs: 0, lastDiff: 255, samples: 0 },
+            payload?.requestId
+          );
+          return;
+        }
+        const res = await waitForFrameStability(video, {
+          minDelayMs: payload?.minDelayMs,
+          maxWaitMs: payload?.maxWaitMs,
+          pollIntervalMs: payload?.pollIntervalMs,
+          diffThreshold: payload?.diffThreshold,
+          requiredStableCount: payload?.requiredStableCount,
+          roiRatio: payload?.roiRatio,
+        });
+        window.electronAPI?.sendMcpWaitStableResponse?.(res, payload?.requestId);
+      })();
+    });
+
+    const unsubMcpSetCalibration = window.electronAPI?.onMcpSetCalibration?.((payload) => {
+      const targetDevice = normalizePreferredDeviceTestSet(payload.deviceTestSetId);
+      if (payload.calibration) {
+        const cal = payload.calibration as HomographyCalibration;
+        saveHomographyCalibration(cal);
+        if (targetDevice === normalizePreferredDeviceTestSet(getStoredDeviceTestSet())) {
+          calibrationRef.current = cal;
+          setCalibration(cal);
+        }
+      } else {
+        clearHomographyCalibration(targetDevice);
+        if (targetDevice === normalizePreferredDeviceTestSet(getStoredDeviceTestSet())) {
+          calibrationRef.current = null;
+          setCalibration(null);
+        }
+      }
     });
 
     // Cleanup on unmount
@@ -2461,14 +2859,18 @@ function CameraPanel() {
       unsubPreOcr?.();
       unsubMcpOcr?.();
       unsubMcpVerify?.();
+      unsubMcpScreenScan?.();
+      unsubMcpWaitStable?.();
+      unsubMcpSetCalibration?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [captureFrame]);
+  }, [captureFrame, runFullScreenScan]);
 
   // Listen for external OCR trigger events (from ControlPanel sequence executor)
   useEffect(() => {
     const handleTriggerOcr = async (event: Event) => {
       const triggerOptions = ((event as CustomEvent<OcrTriggerOptions | undefined>).detail ?? {}) as OcrTriggerOptions;
+      const requestId = triggerOptions.requestId;
       const expectedWordCount = Math.max(
         12,
         Math.min(33, Math.floor(triggerOptions.expectedWordCount ?? EXPECTED_MNEMONIC_COUNT))
@@ -2499,7 +2901,7 @@ function CameraPanel() {
       console.log(
         `[CameraPanel] External OCR trigger received (expected=${expectedWordCount}, merge=${mergeWithStored}, allowPartial=${allowPartial}, requireBip39=${requireBip39})`
       );
-      setIsOcrProcessing(true);
+      setOcrBusy(true);
       setFullFrameImageUrl(null);
       setCapturedImageUrl(null);
       setPreOcrImageUrl(null);
@@ -2551,6 +2953,7 @@ function CameraPanel() {
           window.dispatchEvent(
             new CustomEvent('qa-auto-hw:ocr-result', {
               detail: {
+                requestId,
                 success: false,
                 words: [],
                 confidence: rawResult.confidence,
@@ -2673,13 +3076,14 @@ function CameraPanel() {
           + bestWords.map((w) => `${w.index}.${w.word}${w.original ? `(<-${w.original})` : ''}`).join(' ')
         );
 
+        const currentStoredMnemonic = storedMnemonicRef.current;
         let effectiveMissingIndices = [...bestMissingIndices];
         let finalWordMap = indexedToMap(bestWords);
         if (mergeWithStored && bestWords.length > 0) {
           const mergedByIndex = new Map<number, string>();
           const useStoredMergeBase = !allowPartial;
-          if (useStoredMergeBase && storedMnemonic?.words?.length) {
-            storedMnemonic.words.forEach((word, idx) => {
+          if (useStoredMergeBase && currentStoredMnemonic?.words?.length) {
+            currentStoredMnemonic.words.forEach((word, idx) => {
               if (word) mergedByIndex.set(idx + 1, word);
             });
           }
@@ -2688,9 +3092,9 @@ function CameraPanel() {
           }
           finalWordMap = mergedByIndex;
           effectiveMissingIndices = collectMissingIndices(finalWordMap);
-        } else if (mergeWithStored && bestWords.length === 0 && storedMnemonic?.words?.length) {
+        } else if (mergeWithStored && bestWords.length === 0 && currentStoredMnemonic?.words?.length) {
           const storedMap = indexedToMap(
-            storedMnemonic.words.map((word, idx) => ({
+            currentStoredMnemonic.words.map((word, idx) => ({
               index: idx + 1,
               word,
               wordConfidence: 0,
@@ -2703,8 +3107,8 @@ function CameraPanel() {
         const words = buildSparseWords(finalWordMap);
         const recognizedCount = finalWordMap.size;
         const finalConfidenceByIndex = new Map<number, number>();
-        if (mergeWithStored && Array.isArray(storedMnemonic?.confidences)) {
-          storedMnemonic.confidences.forEach((value, idx) => {
+        if (mergeWithStored && Array.isArray(currentStoredMnemonic?.confidences)) {
+          currentStoredMnemonic.confidences.forEach((value, idx) => {
             if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
               finalConfidenceByIndex.set(idx + 1, value);
             }
@@ -2812,6 +3216,7 @@ function CameraPanel() {
         window.dispatchEvent(
           new CustomEvent('qa-auto-hw:ocr-result', {
             detail: {
+              requestId,
               success: triggerSuccess,
               words,
               confidence: bestConfidence,
@@ -2827,6 +3232,7 @@ function CameraPanel() {
         window.dispatchEvent(
           new CustomEvent('qa-auto-hw:ocr-result', {
             detail: {
+              requestId,
               success: false,
               words: [],
               confidence: 0,
@@ -2835,19 +3241,21 @@ function CameraPanel() {
           })
         );
       } finally {
-        setIsOcrProcessing(false);
+        setOcrBusy(false);
       }
     };
 
     window.addEventListener('qa-auto-hw:trigger-ocr', handleTriggerOcr);
     return () => window.removeEventListener('qa-auto-hw:trigger-ocr', handleTriggerOcr);
-  }, [clearStoredMnemonic, runOcrOnRegion, runSingleOcr, saveStoredMnemonic, storedMnemonic]);
+  }, [clearStoredMnemonic, runOcrOnRegion, runSingleOcr, saveStoredMnemonic, setOcrBusy]);
 
   // Listen for verification OCR trigger events (from ControlPanel verification steps)
   useEffect(() => {
     const handleTriggerVerifyOcr = async (event: Event) => {
       const triggerOptions =
         ((event as CustomEvent<VerifyOcrTriggerOptions | undefined>).detail ?? {}) as VerifyOcrTriggerOptions;
+      const requestId = triggerOptions.requestId;
+      const activeStoredMnemonic = storedMnemonicRef.current;
       const deviceTestSetId = normalizePreferredDeviceTestSet(
         triggerOptions.deviceTestSetId ?? getStoredDeviceTestSet()
       );
@@ -2859,7 +3267,7 @@ function CameraPanel() {
         withOcrSceneDefaults(triggerOptions.optionsSceneConfig, VERIFY_OPTIONS_SCENE)
         ?? deviceVerifySceneConfigs.optionsSceneConfig;
       console.log('[CameraPanel] Verification OCR trigger received');
-      setIsOcrProcessing(true);
+      setOcrBusy(true);
       setFullFrameImageUrl(null);
       setCapturedImageUrl(null);
       setPreOcrImageUrl(null);
@@ -2880,6 +3288,10 @@ function CameraPanel() {
           numberConfidence: number;
           optionsText: string;
           optionsRawWords: string[];
+          slottedOptions: SlottedVerifyOption[];
+          optionsRoi: ROI;
+          frameWidth: number;
+          frameHeight: number;
           optionsConfidence: number;
           optionsImageDataUrl: string;
           optionsPreOcrDataUrl: string;
@@ -2892,9 +3304,9 @@ function CameraPanel() {
         let selectedAttemptScore = Number.NEGATIVE_INFINITY;
         const verifyMaxIndex = Math.max(
           12,
-          Math.min(33, Math.floor(storedMnemonic?.words?.length ?? 12))
+          Math.min(33, Math.floor(activeStoredMnemonic?.words?.length ?? 12))
         );
-        const hasStoredMnemonicWords = !!storedMnemonic && storedMnemonic.words.length > 0;
+        const hasStoredMnemonicWords = !!activeStoredMnemonic && activeStoredMnemonic.words.length > 0;
         const resolveTensAmbiguousFallback = (index: number): number => {
           if (index < 10 || index % 10 !== 0) return -1;
           const reduced = Math.floor(index / 10);
@@ -2936,19 +3348,19 @@ function CameraPanel() {
             numberConfidence = numberResult.confidence;
           }
 
-          const targetWord = storedMnemonic && wordIndex >= 1
-            ? storedMnemonic.words[wordIndex - 1]
+          const targetWord = activeStoredMnemonic && wordIndex >= 1
+            ? activeStoredMnemonic.words[wordIndex - 1]
             : undefined;
           const fallbackIndex = hasStoredMnemonicWords ? resolveTensAmbiguousFallback(wordIndex) : -1;
-          const fallbackWord = fallbackIndex >= 1 && storedMnemonic
-            ? storedMnemonic.words[fallbackIndex - 1]
+          const fallbackWord = fallbackIndex >= 1 && activeStoredMnemonic
+            ? activeStoredMnemonic.words[fallbackIndex - 1]
             : undefined;
           const optionsResult = await runVerifyOptionsOcr({
             frameCanvas,
             targetWord,
             sceneConfig: optionsSceneConfig,
             deviceTestSetId,
-            wordlistHint: inferWordlistHint(storedMnemonic?.words),
+            wordlistHint: inferWordlistHint(activeStoredMnemonic?.words),
             onImageForOcr: (dataUrl) => {
               if (!verifyOptionsSaved && window.electronAPI?.saveCaptureToDownloads) {
                 verifyOptionsSaved = true;
@@ -2974,6 +3386,10 @@ function CameraPanel() {
             numberConfidence,
             optionsText: optionsResult.rawText,
             optionsRawWords: optionsResult.rawOptions,
+            slottedOptions: optionsResult.slottedOptions,
+            optionsRoi: optionsResult.optionsRoi,
+            frameWidth: optionsResult.frameWidth,
+            frameHeight: optionsResult.frameHeight,
             optionsConfidence: optionsResult.confidence,
             optionsImageDataUrl: optionsResult.imageDataUrl,
             optionsPreOcrDataUrl: optionsResult.preOcrImageDataUrl,
@@ -2982,19 +3398,33 @@ function CameraPanel() {
           const rawOptions = candidate.optionsRawWords;
           const mappedOptions = hasStoredMnemonicWords
             ? rawOptions.map((option) =>
-              mapOptionToMnemonicStrict(option, storedMnemonic.words) ?? option
+              mapOptionToMnemonicStrict(option, activeStoredMnemonic.words) ?? option
             )
             : rawOptions;
-          const optionIndex = targetWord ? mappedOptions.indexOf(targetWord) : -1;
-          const fallbackOptionIndex = fallbackWord ? mappedOptions.indexOf(fallbackWord) : -1;
+          const mappedSlotted = candidate.slottedOptions.map((slot) => ({
+            ...slot,
+            mappedWord: hasStoredMnemonicWords
+              ? (mapOptionToMnemonicStrict(slot.word, activeStoredMnemonic.words) ?? slot.word)
+              : slot.word,
+          }));
+          const slotMatch = targetWord ? mappedSlotted.find((s) => s.mappedWord === targetWord) : undefined;
+          const optionIndex = slotMatch
+            ? slotMatch.slotIndex
+            : (targetWord ? mappedOptions.indexOf(targetWord) : -1);
+          const fallbackSlotMatch = fallbackWord ? mappedSlotted.find((s) => s.mappedWord === fallbackWord) : undefined;
+          const fallbackOptionIndex = fallbackSlotMatch
+            ? fallbackSlotMatch.slotIndex
+            : (fallbackWord ? mappedOptions.indexOf(fallbackWord) : -1);
           const matchedByFallback = optionIndex < 0 && fallbackOptionIndex >= 0;
+          const hasReliableOptionLayout = rawOptions.length >= 3 || (!!slotMatch && mappedSlotted.length >= 2);
           const hasBaseReady = candidate.wordIndex >= 1
             && candidate.wordIndex <= verifyMaxIndex
-            && rawOptions.length >= 3;
+            && hasReliableOptionLayout;
           const hasMatchedOption = !hasStoredMnemonicWords
             || (!!targetWord && optionIndex >= 0)
             || matchedByFallback;
           const attemptScore = (optionIndex >= 0 ? 1200 : 0)
+            + (slotMatch ? 120 : 0)
             + (matchedByFallback ? 950 : 0)
             + (hasBaseReady ? 100 : 0)
             + rawOptions.length * 10
@@ -3005,7 +3435,7 @@ function CameraPanel() {
           }
 
           console.log(
-            `[CameraPanel] Verify attempt #${attempt}: index=${candidate.wordIndex}, options=${rawOptions.join(', ') || '(empty)'}, optionsConf=${candidate.optionsConfidence.toFixed(0)}%, target=${targetWord || '(none)'}, optionIndex=${optionIndex}, fallbackIndex=${fallbackIndex}, fallbackWord=${fallbackWord || '(none)'}, fallbackOptionIndex=${fallbackOptionIndex}`
+            `[CameraPanel] Verify attempt #${attempt}: index=${candidate.wordIndex}, options=${rawOptions.join(', ') || '(empty)'}, slots=${mappedSlotted.map((s) => `${s.slotIndex}:${s.mappedWord}`).join(', ') || '(none)'}, optionsConf=${candidate.optionsConfidence.toFixed(0)}%, target=${targetWord || '(none)'}, optionIndex=${optionIndex}, fallbackIndex=${fallbackIndex}, fallbackWord=${fallbackWord || '(none)'}, fallbackOptionIndex=${fallbackOptionIndex}`
           );
 
           // For loaded mnemonic flows (including SLIP39), do not stop early unless
@@ -3036,24 +3466,36 @@ function CameraPanel() {
         setCapturedImageUrl(selectedAttempt.optionsImageDataUrl || null);
         setPreOcrImageUrl(selectedAttempt.optionsPreOcrDataUrl || null);
 
-        const hasStoredMnemonic = !!storedMnemonic && storedMnemonic.words.length > 0;
+        const hasStoredMnemonic = !!activeStoredMnemonic && activeStoredMnemonic.words.length > 0;
 
         // Look up the correct word from stored mnemonic
         let correctWord = hasStoredMnemonic && wordIndex >= 1
-          ? storedMnemonic.words[wordIndex - 1]
+          ? activeStoredMnemonic.words[wordIndex - 1]
           : null;
 
         // Option mapping keeps slot order and avoids permissive fuzzy fallback.
         const mappedOptions = hasStoredMnemonic
           ? rawOptions.map((option) =>
-            mapOptionToMnemonicStrict(option, storedMnemonic.words) ?? option
+            mapOptionToMnemonicStrict(option, activeStoredMnemonic.words) ?? option
           )
           : rawOptions;
+        const mappedSlotted = selectedAttempt.slottedOptions.map((slot) => ({
+          ...slot,
+          mappedWord: hasStoredMnemonic
+            ? (mapOptionToMnemonicStrict(slot.word, activeStoredMnemonic.words) ?? slot.word)
+            : slot.word,
+        }));
 
-        // Find which option index matches the correct word
+        // Find which option index matches the correct word, preferring physical Y-slot localization.
         let optionIndex = -1;
-        if (correctWord && mappedOptions.length > 0) {
-          optionIndex = mappedOptions.indexOf(correctWord);
+        let matchedSlot: (typeof mappedSlotted)[number] | undefined;
+        if (correctWord) {
+          matchedSlot = mappedSlotted.find((s) => s.mappedWord === correctWord);
+          if (matchedSlot) {
+            optionIndex = matchedSlot.slotIndex;
+          } else if (mappedOptions.length > 0) {
+            optionIndex = mappedOptions.indexOf(correctWord);
+          }
         }
         let indexAdjustHint = '';
         if (hasStoredMnemonic && optionIndex < 0) {
@@ -3061,53 +3503,98 @@ function CameraPanel() {
           const fallbackIndex = wordIndex >= 10 && wordIndex % 10 === 0
             ? Math.floor(wordIndex / 10)
             : -1;
-          if (fallbackIndex >= 1 && fallbackIndex <= storedMnemonic.words.length) {
-            const fallbackWord = storedMnemonic.words[fallbackIndex - 1];
-            const fallbackOptionIndex = mappedOptions.indexOf(fallbackWord);
+          if (fallbackIndex >= 1 && fallbackIndex <= activeStoredMnemonic.words.length) {
+            const fallbackWord = activeStoredMnemonic.words[fallbackIndex - 1];
+            const fallbackSlot = mappedSlotted.find((s) => s.mappedWord === fallbackWord);
+            const fallbackOptionIndex = fallbackSlot
+              ? fallbackSlot.slotIndex
+              : mappedOptions.indexOf(fallbackWord);
             if (fallbackOptionIndex >= 0) {
               indexAdjustHint = `数字OCR疑似将 #${fallbackIndex} 识别为 #${wordIndex}，已按候选词修正。`;
               wordIndex = fallbackIndex;
               correctWord = fallbackWord;
               optionIndex = fallbackOptionIndex;
+              matchedSlot = fallbackSlot;
             }
           }
         }
-        if (hasStoredMnemonic && optionIndex < 0 && mappedOptions.length > 0) {
-          // Fallback B: wordIndex unknown (OCR failed to read digit) — scan each option against
-          // the stored mnemonic. The verify screen always shows exactly one correct word;
-          // the other two options are plausible but different words.
+        if (hasStoredMnemonic && wordIndex < 1 && optionIndex < 0 && mappedOptions.length > 0) {
+          // Fallback B: ONLY when wordIndex truly failed to parse (< 1) AND exactly ONE
+          // option uniquely belongs to the stored mnemonic. Never guess if multiple options
+          // appear in the mnemonic or when a concrete wordIndex was already recognized.
+          const uniqueMatches: Array<{ optIdx: number; mnemonicIdx: number; word: string; slot?: (typeof mappedSlotted)[number] }> = [];
           for (let i = 0; i < mappedOptions.length; i++) {
-            const mnemonicIdx = storedMnemonic.words.indexOf(mappedOptions[i]);
+            const mnemonicIdx = activeStoredMnemonic.words.indexOf(mappedOptions[i]);
             if (mnemonicIdx >= 0) {
-              indexAdjustHint = `数字OCR失败，通过选项匹配推断: #${mnemonicIdx + 1} = ${mappedOptions[i]}`;
-              wordIndex = mnemonicIdx + 1;
-              correctWord = mappedOptions[i];
-              optionIndex = i;
-              break;
+              const slot = mappedSlotted.find((s) => s.mappedWord === mappedOptions[i]);
+              uniqueMatches.push({
+                optIdx: slot ? slot.slotIndex : i,
+                mnemonicIdx,
+                word: mappedOptions[i],
+                slot,
+              });
             }
+          }
+          if (uniqueMatches.length === 1) {
+            const only = uniqueMatches[0];
+            indexAdjustHint = `数字OCR失败，通过唯一选项匹配推断: #${only.mnemonicIdx + 1} = ${only.word}`;
+            wordIndex = only.mnemonicIdx + 1;
+            correctWord = only.word;
+            optionIndex = only.optIdx;
+            matchedSlot = only.slot;
+          } else if (uniqueMatches.length > 1) {
+            console.warn(
+              `[CameraPanel] Fallback B aborted: ${uniqueMatches.length} options matched stored mnemonic (${uniqueMatches.map((m) => m.word).join(', ')}), refusing ambiguous click`
+            );
+          }
+        }
+
+        // Compute calibrated physical arm click coordinate when homography calibration exists.
+        const activeCalibration =
+          calibrationRef.current?.deviceTestSetId === deviceTestSetId
+            ? calibrationRef.current
+            : loadHomographyCalibration(deviceTestSetId);
+        let clickCoord: { x: number; y: number } | undefined;
+        if (matchedSlot && activeCalibration) {
+          const fullFrameCenter: Point2D = {
+            x: selectedAttempt.optionsRoi.x + matchedSlot.roiCenter.x,
+            y: selectedAttempt.optionsRoi.y + matchedSlot.roiCenter.y,
+          };
+          const mappedArm = mapFramePixelToArm(
+            activeCalibration,
+            fullFrameCenter,
+            selectedAttempt.frameWidth,
+            selectedAttempt.frameHeight
+          );
+          if (mappedArm) {
+            clickCoord = mappedArm;
           }
         }
 
         console.log(
-          `[CameraPanel] Verify: word #${wordIndex}, hasStored=${hasStoredMnemonic}, correct="${correctWord}", raw=[${rawOptions.join(', ')}], mapped=[${mappedOptions.join(', ')}], optionIndex=${optionIndex}`
+          `[CameraPanel] Verify: word #${wordIndex}, hasStored=${hasStoredMnemonic}, correct="${correctWord}", raw=[${rawOptions.join(', ')}], mapped=[${mappedOptions.join(', ')}], optionIndex=${optionIndex}, slotY=${matchedSlot ? matchedSlot.slotIndex : 'none'}, clickCoord=${clickCoord ? `(${clickCoord.x},${clickCoord.y})` : 'default'}`
         );
 
         // Update display
         let resultText = `验证单词 #${wordIndex}`;
         resultText += ` (数字OCR: "${numberRawText}", 置信度: ${numberConfidence.toFixed(0)}%)\n`;
-        resultText += `助记词状态: ${hasStoredMnemonic ? `已加载 ${storedMnemonic.words.length} 个词` : '未加载'}\n`;
+        resultText += `助记词状态: ${hasStoredMnemonic ? `已加载 ${activeStoredMnemonic.words.length} 个词` : '未加载'}\n`;
         resultText += `正确答案: ${correctWord?.toUpperCase() || '未知'}\n`;
         if (hasStoredMnemonic) {
           resultText += `目标助记词: #${wordIndex} = ${correctWord || '(未知)'}\n`;
-          resultText += `助记词表: ${storedMnemonic.words.map((word, idx) => `${idx + 1}.${word}`).join(', ')}\n`;
+          resultText += `助记词表: ${activeStoredMnemonic.words.map((word, idx) => `${idx + 1}.${word}`).join(', ')}\n`;
         }
         resultText += `原始OCR选项: ${rawOptions.join(', ') || '(空)'}\n`;
         resultText += `映射选项: ${mappedOptions.join(', ') || '(空)'}\n`;
+        if (mappedSlotted.length > 0) {
+          resultText += `物理Y槽位: ${mappedSlotted.map((s) => `槽${s.slotIndex + 1}=${s.mappedWord}`).join(', ')}\n`;
+        }
         if (indexAdjustHint) {
           resultText += `${indexAdjustHint}\n`;
         }
         if (optionIndex >= 0) {
-          resultText += `\n-> 点击选项 ${optionIndex + 1}: ${mappedOptions[optionIndex].toUpperCase()}`;
+          const chosenWord = matchedSlot?.mappedWord ?? mappedOptions[optionIndex] ?? correctWord ?? '';
+          resultText += `\n-> 点击选项 ${optionIndex + 1}: ${chosenWord.toUpperCase()}${clickCoord ? ` [标定坐标 (${clickCoord.x}, ${clickCoord.y})]` : ''}`;
         } else if (!hasStoredMnemonic) {
           resultText += '\n-> 未加载助记词，无法自动确定正确选项';
         } else if (wordIndex < 1) {
@@ -3116,12 +3603,16 @@ function CameraPanel() {
           resultText += '\n-> 未找到匹配选项';
         }
 
-        // 选项区固定3行，点击按"选项在列表中的下标"映射到3个固定屏幕坐标。
-        // 若只读到<3行，说明有一行漏读/两行粘连，此时下标→坐标的映射不可靠，
-        // 极易点错行（曾导致"助记词不正确"）。因此必须读满3行才允许点击，
-        // 否则判为坏帧、触发重拍。
-        const hasThreeOptions = rawOptions.length >= 3;
-        const verifySuccess = hasStoredMnemonic && wordIndex >= 1 && optionIndex >= 0 && !!correctWord && hasThreeOptions;
+        // 选项区固定3行：优先使用 DBNet 物理 Y 坐标槽位（即使某一行漏读也能精准锁定行号）；
+        // 无 Y 槽位匹配时要求读满 3 行再点击，避免列表下标错位导致点错行。
+        const hasReliableRowPosition =
+          rawOptions.length >= 3 || (!!matchedSlot && mappedSlotted.length >= 2);
+        const verifySuccess =
+          hasStoredMnemonic
+          && wordIndex >= 1
+          && optionIndex >= 0
+          && !!correctWord
+          && hasReliableRowPosition;
         const verifyReason = verifySuccess
           ? undefined
           : (
@@ -3129,12 +3620,12 @@ function CameraPanel() {
               ? 'Mnemonic words not loaded'
               : wordIndex < 1
                 ? `Failed to detect verification word index (number OCR="${numberRawText || '(empty)'}")`
-                : wordIndex > storedMnemonic.words.length
-                  ? `Verification word index out of range: ${wordIndex}/${storedMnemonic.words.length}`
-                : rawOptions.length === 0
+                : wordIndex > activeStoredMnemonic.words.length
+                  ? `Verification word index out of range: ${wordIndex}/${activeStoredMnemonic.words.length}`
+                : rawOptions.length === 0 && mappedSlotted.length === 0
                   ? 'No option words recognized'
-                : !hasThreeOptions
-                  ? `Only ${rawOptions.length}/3 option rows recognized (retry): rawOptions="${rawOptions.join(', ')}"`
+                : !hasReliableRowPosition
+                  ? `Only ${rawOptions.length}/3 option rows recognized without Y-slot confirmation (retry): rawOptions="${rawOptions.join(', ')}"`
                   : `Correct word not found in detected options (wordIndex=${wordIndex}, targetWord="${correctWord || '(unknown)'}", rawOptions="${rawOptions.join(', ') || '(empty)'}", mappedOptions="${mappedOptions.join(', ') || '(empty)'}")`
           );
 
@@ -3148,13 +3639,16 @@ function CameraPanel() {
         window.dispatchEvent(
           new CustomEvent('qa-auto-hw:verify-ocr-result', {
             detail: {
+              requestId,
               success: verifySuccess,
               optionIndex,
               wordIndex,
               correctWord: correctWord || '',
               rawOptions,
               matchedOptions: mappedOptions,
-              mnemonicWords: hasStoredMnemonic ? [...storedMnemonic.words] : [],
+              mnemonicWords: hasStoredMnemonic ? [...activeStoredMnemonic.words] : [],
+              numberRawText,
+              clickCoord,
               reason: verifyReason,
             },
           })
@@ -3164,32 +3658,35 @@ function CameraPanel() {
         window.dispatchEvent(
           new CustomEvent('qa-auto-hw:verify-ocr-result', {
             detail: {
+              requestId,
               success: false,
               optionIndex: -1,
               wordIndex: -1,
               correctWord: '',
               rawOptions: [],
               matchedOptions: [],
-              mnemonicWords: storedMnemonic?.words ? [...storedMnemonic.words] : [],
+              mnemonicWords: activeStoredMnemonic?.words ? [...activeStoredMnemonic.words] : [],
+              numberRawText: '',
               reason: err instanceof Error ? err.message : 'Unknown verification OCR error',
             },
           })
         );
       } finally {
-        setIsOcrProcessing(false);
+        setOcrBusy(false);
       }
     };
 
     window.addEventListener('qa-auto-hw:trigger-verify-ocr', handleTriggerVerifyOcr);
     return () => window.removeEventListener('qa-auto-hw:trigger-verify-ocr', handleTriggerVerifyOcr);
-  }, [runNumberOcr, runVerifyOptionsOcr, storedMnemonic]);
+  }, [runNumberOcr, runVerifyOptionsOcr, setOcrBusy]);
 
   // 导入逐词校验：OCR 键盘输入框里当前显示的大字单词，返回识别到的最长字母串
   useEffect(() => {
     const handleTriggerFieldOcr = async (event: Event) => {
       const detail = (event as CustomEvent).detail as
-        | { sceneConfig?: OcrSceneConfig }
+        | { requestId?: string; sceneConfig?: OcrSceneConfig }
         | undefined;
+      const requestId = detail?.requestId;
       let recognized = '';
       try {
         const scene = detail?.sceneConfig
@@ -3211,12 +3708,312 @@ function CameraPanel() {
         console.warn('[CameraPanel] field OCR failed:', err);
       }
       window.dispatchEvent(
-        new CustomEvent('qa-auto-hw:field-ocr-result', { detail: { text: recognized } })
+        new CustomEvent('qa-auto-hw:field-ocr-result', { detail: { requestId, text: recognized } })
       );
     };
     window.addEventListener('qa-auto-hw:trigger-field-ocr', handleTriggerFieldOcr);
     return () => window.removeEventListener('qa-auto-hw:trigger-field-ocr', handleTriggerFieldOcr);
   }, [runOcrOnRegion]);
+
+  // Listen for full-screen OCR scan trigger events (from ControlPanel visual steps)
+  useEffect(() => {
+    const handleTriggerScreenScan = async (event: Event) => {
+      const detail = (event as CustomEvent<ScreenScanTriggerOptions | undefined>).detail ?? {};
+      const result = await runFullScreenScan({
+        deviceTestSetId: detail.deviceTestSetId,
+        waitStable: detail.waitStable,
+        minDelayMs: detail.minDelayMs,
+        maxWaitMs: detail.maxWaitMs,
+      });
+      window.dispatchEvent(
+        new CustomEvent('qa-auto-hw:screen-scan-result', {
+          detail: { ...result, requestId: detail.requestId },
+        })
+      );
+    };
+    window.addEventListener('qa-auto-hw:trigger-screen-scan', handleTriggerScreenScan);
+    return () => window.removeEventListener('qa-auto-hw:trigger-screen-scan', handleTriggerScreenScan);
+  }, [runFullScreenScan]);
+
+  // Listen for frame-stability wait trigger events (from ControlPanel to replace fixed delays)
+  useEffect(() => {
+    const handleTriggerWaitStable = async (event: Event) => {
+      const detail = (event as CustomEvent<(FrameStabilityOptions & { requestId?: string }) | undefined>).detail ?? {};
+      const video = videoRef.current;
+      const result: FrameStabilityResult = video && video.readyState >= 2
+        ? await waitForFrameStability(video, {
+            minDelayMs: detail.minDelayMs,
+            maxWaitMs: detail.maxWaitMs,
+            pollIntervalMs: detail.pollIntervalMs,
+            diffThreshold: detail.diffThreshold,
+            requiredStableCount: detail.requiredStableCount,
+            roiRatio: detail.roiRatio,
+          })
+        : { settled: false, elapsedMs: 0, lastDiff: 255, samples: 0 };
+      window.dispatchEvent(
+        new CustomEvent('qa-auto-hw:wait-stable-result', {
+          detail: { ...result, requestId: detail.requestId },
+        })
+      );
+    };
+    window.addEventListener('qa-auto-hw:trigger-wait-stable', handleTriggerWaitStable);
+    return () => window.removeEventListener('qa-auto-hw:trigger-wait-stable', handleTriggerWaitStable);
+  }, []);
+
+  // Serial real-time OCR HUD polling loop (yields automatically while sequence OCR is busy)
+  useEffect(() => {
+    if (!showLiveHud) return undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const tick = async () => {
+      if (cancelled) return;
+      if (!isOcrProcessingRef.current && videoRef.current && videoRef.current.readyState >= 2) {
+        await runFullScreenScan({
+          deviceTestSetId: getStoredDeviceTestSet(),
+          waitStable: false,
+        });
+      }
+      if (!cancelled) {
+        timer = setTimeout(() => {
+          void tick();
+        }, 220);
+      }
+    };
+
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [showLiveHud, runFullScreenScan]);
+
+  // Render live OCR boxes & 4-point calibration markers onto the HUD overlay canvas
+  useEffect(() => {
+    const hudCanvas = hudCanvasRef.current;
+    const viewport = viewportRef.current;
+    if (!hudCanvas || !viewport) return;
+
+    const rect = viewport.getBoundingClientRect();
+    const cssW = Math.max(1, Math.round(rect.width));
+    const cssH = Math.max(1, Math.round(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    if (hudCanvas.width !== Math.round(cssW * dpr) || hudCanvas.height !== Math.round(cssH * dpr)) {
+      hudCanvas.width = Math.round(cssW * dpr);
+      hudCanvas.height = Math.round(cssH * dpr);
+    }
+
+    const ctx = hudCanvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    // Draw OCR boxes when Live HUD is active
+    if (showLiveHud && liveScan && liveScan.frameWidth > 0 && liveScan.frameHeight > 0) {
+      const sx = cssW / liveScan.frameWidth;
+      const sy = cssH / liveScan.frameHeight;
+      const isAlertPage = liveScan.analysis.isErrorOrUnexpected;
+      const strokeColor = isAlertPage ? '#fb923c' : '#22c55e';
+      const fillBg = isAlertPage ? 'rgba(234, 88, 12, 0.85)' : 'rgba(15, 23, 42, 0.82)';
+
+      ctx.lineWidth = 1.5;
+      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textBaseline = 'top';
+
+      for (const box of liveScan.boxes) {
+        const bx = box.x * sx;
+        const by = box.y * sy;
+        const bw = Math.max(4, box.w * sx);
+        const bh = Math.max(4, box.h * sy);
+
+        ctx.strokeStyle = strokeColor;
+        ctx.strokeRect(bx, by, bw, bh);
+
+        const armTag = box.armCoord ? ` -> (${box.armCoord.x},${box.armCoord.y})` : '';
+        const labelText = `${box.text}${armTag}`;
+        const textWidth = ctx.measureText(labelText).width;
+        const pillW = Math.min(cssW - 4, textWidth + 6);
+        const pillH = 13;
+        const pillX = Math.max(2, Math.min(cssW - pillW - 2, bx));
+        const pillY = by >= pillH + 2 ? by - pillH - 1 : Math.min(cssH - pillH - 2, by + bh + 1);
+
+        ctx.fillStyle = fillBg;
+        ctx.fillRect(pillX, pillY, pillW, pillH);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(labelText, pillX + 3, pillY + 1.5, pillW - 6);
+      }
+    }
+
+    // Draw 4-point calibration markers when calibrating
+    if (isCalibrating && calibrationPairs.length > 0) {
+      ctx.font = 'bold 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < calibrationPairs.length; i++) {
+        const pair = calibrationPairs[i];
+        const px = (pair.pixel.x / ROI_REFERENCE_FRAME.width) * cssW;
+        const py = (pair.pixel.y / ROI_REFERENCE_FRAME.height) * cssH;
+
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(px, py, 6, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(px - 10, py);
+        ctx.lineTo(px + 10, py);
+        ctx.moveTo(px, py - 10);
+        ctx.lineTo(px, py + 10);
+        ctx.stroke();
+
+        const tag = `P${i + 1}(${pair.arm.x},${pair.arm.y})`;
+        const tw = ctx.measureText(tag).width + 8;
+        const tx = Math.min(cssW - tw - 2, px + 8);
+        const ty = Math.max(10, Math.min(cssH - 10, py));
+        ctx.fillStyle = 'rgba(2, 132, 199, 0.9)';
+        ctx.fillRect(tx, ty - 8, tw, 16);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(tag, tx + 4, ty);
+      }
+    }
+
+    ctx.restore();
+  }, [showLiveHud, liveScan, isCalibrating, calibrationPairs]);
+
+  // Helper to update preview RMS whenever calibration pairs change
+  const recomputeCalibrationPreview = useCallback(
+    (pairs: CalibrationPointPair[], device: PreferredDeviceTestSetId) => {
+      if (pairs.length < 4) {
+        setCalPreviewRms(null);
+        setCalError(null);
+        return;
+      }
+      const fitted = fitHomographyCalibration(device, pairs, {
+        x: armDisplayRef.current.currentX,
+        y: armDisplayRef.current.currentY,
+      });
+      if (!fitted) {
+        setCalPreviewRms(null);
+        setCalError('标定点可能共线，请选择屏幕四角分布更分散的点位');
+      } else {
+        setCalPreviewRms(fitted.rmsErrorMm);
+        setCalError(null);
+      }
+    },
+    []
+  );
+
+  const handleToggleCalibration = () => {
+    if (isCalibrating) {
+      setIsCalibrating(false);
+      setCalError(null);
+      return;
+    }
+    const currentDevice = getStoredDeviceTestSet();
+    setActiveDeviceId(currentDevice);
+    setCalArmX(String(armDisplayRef.current.currentX));
+    setCalArmY(String(armDisplayRef.current.currentY));
+    const existing = loadHomographyCalibration(currentDevice);
+    if (existing?.pairs?.length) {
+      setCalibrationPairs(existing.pairs);
+      setCalPreviewRms(existing.rmsErrorMm);
+    } else {
+      setCalibrationPairs([]);
+      setCalPreviewRms(null);
+    }
+    setCalError(null);
+    setIsCalibrating(true);
+  };
+
+  const handleViewportMouseMove = (event: React.MouseEvent<HTMLDivElement>) => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const rect = viewport.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+    const refPixel: Point2D = {
+      x: Math.round(nx * ROI_REFERENCE_FRAME.width),
+      y: Math.round(ny * ROI_REFERENCE_FRAME.height),
+    };
+    const armCoord = calibrationRef.current
+      ? mapFramePixelToArm(
+          calibrationRef.current,
+          refPixel,
+          ROI_REFERENCE_FRAME.width,
+          ROI_REFERENCE_FRAME.height
+        )
+      : null;
+    setHoverInfo({ refPixel, armCoord });
+  };
+
+  const handleViewportClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!isCalibrating) return;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const rect = viewport.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const armX = Number(calArmX);
+    const armY = Number(calArmY);
+    if (!Number.isFinite(armX) || !Number.isFinite(armY)) {
+      setCalError('请填写有效的机械臂物理坐标 X / Y (mm)');
+      return;
+    }
+
+    const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+    const refPixel: Point2D = {
+      x: Math.round(nx * ROI_REFERENCE_FRAME.width),
+      y: Math.round(ny * ROI_REFERENCE_FRAME.height),
+    };
+
+    const nextPairs: CalibrationPointPair[] = [
+      ...calibrationPairs,
+      {
+        pixel: refPixel,
+        arm: { x: Math.round(armX), y: Math.round(armY) },
+        label: `P${calibrationPairs.length + 1}`,
+      },
+    ];
+    setCalibrationPairs(nextPairs);
+    recomputeCalibrationPreview(nextPairs, activeDeviceId);
+  };
+
+  const handleSaveCalibration = () => {
+    const fitted = fitHomographyCalibration(activeDeviceId, calibrationPairs, {
+      x: armDisplayRef.current.currentX,
+      y: armDisplayRef.current.currentY,
+    });
+    if (!fitted) {
+      setCalError('无法拟合单应矩阵，请确保至少有 4 个非共线点位');
+      return;
+    }
+    saveHomographyCalibration(fitted);
+    calibrationRef.current = fitted;
+    setCalibration(fitted);
+    setCalPreviewRms(fitted.rmsErrorMm);
+    setCalError(null);
+    setIsCalibrating(false);
+  };
+
+  const handleUndoCalibrationPoint = () => {
+    const nextPairs = calibrationPairs.slice(0, -1);
+    setCalibrationPairs(nextPairs);
+    recomputeCalibrationPreview(nextPairs, activeDeviceId);
+  };
+
+  const handleClearSavedCalibration = () => {
+    clearHomographyCalibration(activeDeviceId);
+    calibrationRef.current = null;
+    setCalibration(null);
+    setCalibrationPairs([]);
+    setCalPreviewRms(null);
+    setCalError(null);
+  };
 
   // Handle device selection change
   const handleDeviceChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
@@ -3236,6 +4033,9 @@ function CameraPanel() {
       })
     );
   };
+
+  const showTopHudBar = armDisplayState.isConnected || showLiveHud || isCalibrating || !!calibration;
+  const showBottomHudBar = !!hoverInfo || (showLiveHud && !!liveScan?.analysis.isErrorOrUnexpected);
 
   return (
     <div className="camera-panel">
@@ -3260,7 +4060,13 @@ function CameraPanel() {
       )}
 
       <div className="camera-container">
-        <div className="camera-viewport">
+        <div
+          ref={viewportRef}
+          className={`camera-viewport ${isCalibrating ? 'calibrating' : ''}`}
+          onClick={handleViewportClick}
+          onMouseMove={handleViewportMouseMove}
+          onMouseLeave={() => setHoverInfo(null)}
+        >
           {error ? (
             <div className="camera-error">
               <span className="error-icon">📷</span>
@@ -3275,8 +4081,40 @@ function CameraPanel() {
               muted
             />
           )}
+          <canvas ref={hudCanvasRef} className="overlay-hud-canvas" />
           {showCrosshair && <div className="overlay-crosshair" />}
           {showGrid && <div className="overlay-grid" />}
+
+          {showTopHudBar && (
+            <div className="camera-hud-bar">
+              <span className={`camera-hud-pill ${armDisplayState.isConnected ? 'ok' : ''}`}>
+                Arm ({armDisplayState.currentX}, {armDisplayState.currentY})
+              </span>
+              {showLiveHud && liveScan && (
+                <span className={`camera-hud-pill ${liveScan.analysis.isErrorOrUnexpected ? 'warn' : 'ok'}`}>
+                  {liveScan.analysis.summary} · {liveScan.elapsedMs}ms
+                </span>
+              )}
+              <span className={`camera-hud-pill ${calibration ? 'ok' : ''}`}>
+                {calibration ? `标定 RMS ${calibration.rmsErrorMm}mm` : '未标定'}
+              </span>
+            </div>
+          )}
+
+          {showBottomHudBar && (
+            <div className="camera-hud-bottom">
+              <span>
+                {hoverInfo
+                  ? `px(${hoverInfo.refPixel.x},${hoverInfo.refPixel.y})${hoverInfo.armCoord ? ` -> Arm(${hoverInfo.armCoord.x},${hoverInfo.armCoord.y})` : ''}`
+                  : ''}
+              </span>
+              {showLiveHud && liveScan?.analysis.isErrorOrUnexpected && liveScan.analysis.suggestedBackAction && (
+                <span className="camera-hud-pill warn">
+                  建议返回: {liveScan.analysis.suggestedBackAction.label}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -3292,6 +4130,20 @@ function CameraPanel() {
           onClick={() => setShowGrid(!showGrid)}
         >
           网格
+        </button>
+        <button
+          className={`overlay-btn ${showLiveHud ? 'active' : ''}`}
+          onClick={() => setShowLiveHud(!showLiveHud)}
+          title="实时检测画面中的文字框、坐标映射、当前页面状态和异常返回建议"
+        >
+          {showLiveHud ? '实时 OCR: 开' : '实时 OCR'}
+        </button>
+        <button
+          className={`overlay-btn ${isCalibrating ? 'active' : ''}`}
+          onClick={handleToggleCalibration}
+          title="4 点单应标定：建立画面像素与机械臂毫米坐标的精确映射"
+        >
+          {calibration ? '坐标标定 ✓' : '坐标标定'}
         </button>
         <button
           className={`overlay-btn ocr-btn ${isOcrProcessing ? 'processing' : ''}`}
@@ -3314,6 +4166,104 @@ function CameraPanel() {
           </span>
         )}
       </div>
+
+      {isCalibrating && (
+        <div className="calibration-panel">
+          <div className="calibration-header">
+            <span>4 点坐标标定 ({activeDeviceId.toUpperCase()})</span>
+            <span>
+              {calPreviewRms !== null
+                ? `拟合 RMS: ${calPreviewRms} mm`
+                : `已采点: ${calibrationPairs.length}/4`}
+            </span>
+          </div>
+          <div className="calibration-hint">
+            填写该参考点对应的机械臂物理坐标 (X, Y)，再在上方实时画面中点击该点位置（建议选取屏幕四角共 4 点）。
+          </div>
+          <div className="calibration-inputs">
+            <label>
+              X(mm):{' '}
+              <input
+                type="number"
+                value={calArmX}
+                onChange={(e) => setCalArmX(e.target.value)}
+              />
+            </label>
+            <label>
+              Y(mm):{' '}
+              <input
+                type="number"
+                value={calArmY}
+                onChange={(e) => setCalArmY(e.target.value)}
+              />
+            </label>
+            <button
+              className="overlay-btn"
+              onClick={() => {
+                setCalArmX(String(armDisplayRef.current.currentX));
+                setCalArmY(String(armDisplayRef.current.currentY));
+              }}
+            >
+              读取当前臂位 ({armDisplayState.currentX},{armDisplayState.currentY})
+            </button>
+          </div>
+          {calibrationPairs.length > 0 && (
+            <div className="calibration-pairs">
+              {calibrationPairs.map((pair, idx) => (
+                <div key={`${pair.pixel.x}-${pair.pixel.y}-${idx}`}>
+                  P{idx + 1}: px({pair.pixel.x}, {pair.pixel.y}) ↔ Arm({pair.arm.x}, {pair.arm.y})
+                </div>
+              ))}
+            </div>
+          )}
+          {calError && (
+            <div className="calibration-hint" style={{ color: '#fb923c' }}>
+              {calError}
+            </div>
+          )}
+          <div className="calibration-actions">
+            <button
+              className="overlay-btn active"
+              disabled={calibrationPairs.length < 4 || calPreviewRms === null}
+              onClick={handleSaveCalibration}
+            >
+              保存标定
+            </button>
+            <button
+              className="overlay-btn"
+              disabled={calibrationPairs.length === 0}
+              onClick={handleUndoCalibrationPoint}
+            >
+              撤销一点
+            </button>
+            <button
+              className="overlay-btn"
+              disabled={calibrationPairs.length === 0}
+              onClick={() => {
+                setCalibrationPairs([]);
+                setCalPreviewRms(null);
+                setCalError(null);
+              }}
+            >
+              清空重标
+            </button>
+            {calibration && (
+              <button
+                className="overlay-btn"
+                onClick={handleClearSavedCalibration}
+              >
+                清除已存标定
+              </button>
+            )}
+            <button
+              className="overlay-btn"
+              onClick={() => setIsCalibrating(false)}
+            >
+              退出
+            </button>
+          </div>
+        </div>
+      )}
 
       {ocrResult && (
         <div className="ocr-result">
