@@ -19,7 +19,11 @@
     "typecheck": "tsc --noEmit",
     "electron:dev": "vite",
     "electron:build": "vite build && electron-builder",
-    "electron:build:all": "vite build && electron-builder -mwl"
+    "electron:build:all": "vite build && electron-builder -mwl",
+    "cli-qa:build": "npm --prefix onekey-cli-qa run build",
+    "cli-qa:sync": "npm --prefix onekey-cli-qa run sync-datasets",
+    "cli-qa:probe": "node onekey-cli-qa/dist/index.js probe",
+    "cli-qa:run": "node onekey-cli-qa/dist/index.js run"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.3",

@@ -4,20 +4,39 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 
+export type PaddleOcrLayoutHint =
+  | 'mnemonic'
+  | 'verify-options'
+  | 'verify-number'
+  | 'generic'
+  | 'screen-scan';
+
 export interface PaddleOcrEnRequest {
   imageDataUrl: string;
-  layoutHint?: 'mnemonic' | 'verify-options' | 'verify-number' | 'generic';
+  layoutHint?: PaddleOcrLayoutHint;
   expectedWordCount?: number;
   recVariantCount?: number;
   /** Closed wordlist of the current flow (BIP39 vs SLIP39 — never mixed). */
   wordlistHint?: 'bip39' | 'slip39';
 }
 
+export interface PaddleOcrBox {
+  text: string;
+  confidence: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface PaddleOcrEnResult {
   text: string;
   confidence: number;
-  backend: 'PP-OCRv6_medium_rec_onnx';
+  backend: 'PP-OCRv6_small_rec_onnx' | 'PP-OCRv6_medium_rec_onnx' | string;
   elapsedMs: number;
+  mode?: string;
+  model?: string;
+  boxes?: PaddleOcrBox[];
 }
 
 export interface PaddleOcrEnHealthStatus {
@@ -33,18 +52,27 @@ export interface PaddleOcrEnHealthStatus {
 
 const execFileAsync = promisify(execFile);
 const HEALTH_CACHE_TTL_MS = 30 * 1000;
+const OCR_REQUEST_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.QA_AUTO_HW_OCR_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw >= 3000 && raw <= 120000) {
+    return Math.round(raw);
+  }
+  return 20 * 1000;
+})();
+const OCR_BOOT_TIMEOUT_MS = 25 * 1000;
+
 const REQUIRED_PYTHON_MODULES = [
-  'paddleocr',
-  'paddle',
   'onnxruntime',
   'cv2',
   'PIL',
   'yaml',
-  'huggingface_hub',
+  'numpy',
 ] as const;
-const REQUIRED_MODEL_CONFIGS = [
+
+const REQUIRED_MODEL_GROUPS = [
   {
-    name: 'PP-OCRv6_medium_rec_onnx',
+    role: 'rec',
+    candidateNames: ['PP-OCRv6_small_rec_onnx', 'PP-OCRv6_medium_rec_onnx'],
     envKeys: [
       'QA_AUTO_HW_OCR_MODEL_DIR',
       'QA_AUTO_HW_EN_OCR_MODEL_DIR',
@@ -52,16 +80,13 @@ const REQUIRED_MODEL_CONFIGS = [
     ],
   },
   {
-    name: 'PP-OCRv6_medium_det_onnx',
+    role: 'det',
+    candidateNames: ['PP-OCRv6_small_det_onnx', 'PP-OCRv6_medium_det_onnx'],
     envKeys: ['QA_AUTO_HW_OCR_DET_MODEL_DIR'],
   },
 ] as const;
-const REQUIRED_MODEL_FILE_CONFIGS = [
-  {
-    suffixes: ['inference.json', 'inference.onnx', 'inference.yml'],
-  },
-] as const;
-const REQUIRED_MODEL_FILES = REQUIRED_MODEL_FILE_CONFIGS[0].suffixes;
+
+const REQUIRED_MODEL_FILES = ['inference.onnx', 'inference.yml'] as const;
 
 let cachedHealthStatus: { expiresAt: number; value: PaddleOcrEnHealthStatus } | null = null;
 
@@ -119,21 +144,23 @@ function resolveProjectRootCandidates(): string[] {
 }
 
 function resolveModelDir(
-  defaultName: string,
+  candidateNames: readonly string[],
   envKeys: readonly string[]
-): string | null {
+): { name: string; dir: string } | null {
   for (const envKey of envKeys) {
     const value = (process.env[envKey] || '').trim();
     if (value) {
       const resolved = path.resolve(value);
-      return fs.existsSync(resolved) ? resolved : null;
+      return fs.existsSync(resolved) ? { name: path.basename(resolved), dir: resolved } : null;
     }
   }
 
-  for (const root of resolveProjectRootCandidates()) {
-    const candidate = path.join(root, 'models', 'paddle_ocr', defaultName);
-    if (fs.existsSync(candidate)) {
-      return candidate;
+  for (const defaultName of candidateNames) {
+    for (const root of resolveProjectRootCandidates()) {
+      const candidate = path.join(root, 'models', 'paddle_ocr', defaultName);
+      if (fs.existsSync(candidate)) {
+        return { name: defaultName, dir: candidate };
+      }
     }
   }
 
@@ -185,24 +212,43 @@ async function probePythonEnvironment(
 function collectMissingModels(): string[] {
   const missingModels: string[] = [];
 
-  for (const config of REQUIRED_MODEL_CONFIGS) {
-    const modelDir = resolveModelDir(config.name, config.envKeys);
-    if (!modelDir) {
-      missingModels.push(`${config.name}: directory not found`);
+  for (const group of REQUIRED_MODEL_GROUPS) {
+    const resolved = resolveModelDir(group.candidateNames, group.envKeys);
+    if (!resolved) {
+      missingModels.push(`${group.candidateNames.join(' / ')}: directory not found`);
       continue;
     }
 
     for (const fileName of REQUIRED_MODEL_FILES) {
-      const filePath = path.join(modelDir, fileName);
+      const filePath = path.join(resolved.dir, fileName);
       if (!fs.existsSync(filePath)) {
-        missingModels.push(`${config.name}: missing ${fileName}`);
+        missingModels.push(`${resolved.name}: missing ${fileName}`);
       } else if (isGitLfsPointerFile(filePath)) {
-        missingModels.push(`${config.name}: ${fileName} is a Git LFS pointer, not a real model file`);
+        missingModels.push(`${resolved.name}: ${fileName} is a Git LFS pointer, not a real model file`);
       }
     }
   }
 
   return missingModels;
+}
+
+function parseBoxes(raw: unknown): PaddleOcrBox[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const boxes: PaddleOcrBox[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Record<string, unknown>;
+    if (typeof candidate.text !== 'string') continue;
+    boxes.push({
+      text: candidate.text,
+      confidence: typeof candidate.confidence === 'number' ? candidate.confidence : 0,
+      x: typeof candidate.x === 'number' ? candidate.x : 0,
+      y: typeof candidate.y === 'number' ? candidate.y : 0,
+      w: typeof candidate.w === 'number' ? candidate.w : 0,
+      h: typeof candidate.h === 'number' ? candidate.h : 0,
+    });
+  }
+  return boxes;
 }
 
 export async function getPaddleOcrEnHealth(
@@ -278,20 +324,36 @@ class PaddleOcrEnDaemon {
   async send(request: PaddleOcrEnRequest): Promise<PaddleOcrEnResult> {
     await this.ensureStarted();
 
-    if (!this.child) {
-      throw new Error('PP-OCRv6 rec daemon is not running');
+    const activeChild = this.child;
+    if (!activeChild) {
+      throw new Error('PP-OCRv6 daemon is not running');
     }
 
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
         this.pending.delete(id);
-        reject(new Error('PP-OCRv6 rec request timed out after 2 minutes'));
-      }, 2 * 60 * 1000);
+        const timeoutError = new Error(
+          `PP-OCRv6 request timed out after ${Math.round(OCR_REQUEST_TIMEOUT_MS / 1000)}s; restarting OCR daemon`
+        );
+        console.warn(`[paddleOcrEn] ${timeoutError.message}`);
+        reject(timeoutError);
+        // Kill the wedged subprocess so subsequent requests can spin up a fresh daemon instead of piling up on stdin.
+        this.resetStalledProcess(activeChild, timeoutError);
+      }, OCR_REQUEST_TIMEOUT_MS);
 
       this.pending.set(id, { resolve, reject, timer });
       const line = JSON.stringify({ id, ...request });
-      this.child?.stdin.write(`${line}\n`);
+      try {
+        activeChild.stdin.write(`${line}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        const writeError = err instanceof Error ? err : new Error(String(err));
+        reject(new Error(`Failed to write to PP-OCRv6 daemon stdin: ${writeError.message}`));
+        this.resetStalledProcess(activeChild, writeError);
+      }
     });
   }
 
@@ -302,7 +364,21 @@ class PaddleOcrEnDaemon {
     }
     this.startPromise = null;
     this.stdoutBuffer = '';
-    this.rejectAllPending(new Error('PP-OCRv6 rec daemon stopped'));
+    this.rejectAllPending(new Error('PP-OCRv6 daemon stopped'));
+  }
+
+  private resetStalledProcess(targetChild: ChildProcessWithoutNullStreams, reason: Error): void {
+    if (this.child === targetChild) {
+      this.child = null;
+      this.startPromise = null;
+      this.stdoutBuffer = '';
+      this.rejectAllPending(reason);
+    }
+    try {
+      targetChild.kill('SIGKILL');
+    } catch {
+      // ignore already exited child
+    }
   }
 
   private async ensureStarted(): Promise<void> {
@@ -340,16 +416,28 @@ class PaddleOcrEnDaemon {
       this.child = child;
       this.stderrBuffer = '';
       this.stdoutBuffer = '';
+      let isReady = false;
 
       const bootTimeout = setTimeout(() => {
-        child.kill('SIGKILL');
-        reject(new Error('Timed out while starting PP-OCRv6 rec daemon'));
-      }, 45 * 1000);
+        if (isReady) return;
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        if (this.child === child) {
+          this.child = null;
+        }
+        reject(new Error(`Timed out after ${OCR_BOOT_TIMEOUT_MS / 1000}s while starting PP-OCRv6 daemon`));
+      }, OCR_BOOT_TIMEOUT_MS);
 
       child.stdout.on('data', (chunk: Buffer) => {
+        if (this.child !== child) return;
         this.stdoutBuffer += chunk.toString();
         this.consumeStdoutLines({
           onReady: () => {
+            if (isReady) return;
+            isReady = true;
             clearTimeout(bootTimeout);
             resolve();
           },
@@ -366,16 +454,23 @@ class PaddleOcrEnDaemon {
 
       child.on('error', (err) => {
         clearTimeout(bootTimeout);
-        this.child = null;
-        reject(new Error(`Failed to start PP-OCRv6 rec daemon: ${err.message}`));
+        if (this.child === child) {
+          this.child = null;
+        }
+        reject(new Error(`Failed to start PP-OCRv6 daemon: ${err.message}`));
       });
 
       child.on('close', (code) => {
         clearTimeout(bootTimeout);
-        this.child = null;
-        this.startPromise = null;
-        const reason = `PP-OCRv6 rec daemon exited with code ${code}. stderr: ${this.stderrBuffer.trim() || '(empty)'}`;
-        this.rejectAllPending(new Error(reason));
+        const reason = `PP-OCRv6 daemon exited with code ${code}. stderr: ${this.stderrBuffer.trim() || '(empty)'}`;
+        if (this.child === child) {
+          this.child = null;
+          this.startPromise = null;
+          this.rejectAllPending(new Error(reason));
+        }
+        if (!isReady) {
+          reject(new Error(reason));
+        }
       });
     }).finally(() => {
       this.startPromise = null;
@@ -400,8 +495,10 @@ class PaddleOcrEnDaemon {
 
       if (parsed.type === 'ready') {
         console.log(
-          `[paddleOcrEn] OCR server ready (script version: ${
+          `[paddleOcrEn] OCR server ready (version=${
             typeof parsed.scriptVersion === 'string' ? parsed.scriptVersion : 'pre-versioning'
+          }, rec=${typeof parsed.recModel === 'string' ? parsed.recModel : 'unknown'}, det=${
+            typeof parsed.detModel === 'string' ? parsed.detModel : 'none'
           })`
         );
         options?.onReady?.();
@@ -420,16 +517,20 @@ class PaddleOcrEnDaemon {
         const errorText =
           typeof parsed.error === 'string'
             ? parsed.error
-            : 'Unknown PP-OCRv6 rec daemon error';
+            : 'Unknown PP-OCRv6 daemon error';
         pending.reject(new Error(errorText));
         continue;
       }
 
+      const modelName = typeof parsed.model === 'string' ? parsed.model : 'PP-OCRv6_small_rec_onnx';
       pending.resolve({
         text: typeof parsed.text === 'string' ? parsed.text : '',
         confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0,
-        backend: 'PP-OCRv6_medium_rec_onnx',
+        backend: modelName,
         elapsedMs: typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : 0,
+        mode: typeof parsed.mode === 'string' ? parsed.mode : undefined,
+        model: modelName,
+        boxes: parseBoxes(parsed.boxes),
       });
     }
   }

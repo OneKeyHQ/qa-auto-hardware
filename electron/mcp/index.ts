@@ -21,6 +21,8 @@ import {
   executeArmMove,
   armClickSchema,
   executeArmClick,
+  armBatchTapSchema,
+  executeArmBatchTap,
   captureFrameSchema,
   executeCaptureFrame,
   // New automation tools
@@ -41,6 +43,19 @@ import {
   executeMnemonicStore,
   mnemonicVerifySchema,
   executeMnemonicVerify,
+  // Real-time visual OCR & closed-loop navigation tools
+  ocrScanSchema,
+  executeOcrScan,
+  waitForTextSchema,
+  executeWaitForText,
+  clickTextSchema,
+  executeClickText,
+  navigateBackSchema,
+  executeNavigateBack,
+  autoAlignViewSchema,
+  executeAutoAlignView,
+  calibrateHomographySchema,
+  executeCalibrateHomography,
 } from './tools';
 import { ARM_STATUS_URI, getArmStatusResource } from './resources';
 import { DEVICE_TEST_SETS, getAllSequenceIds } from './sequenceSets';
@@ -208,6 +223,37 @@ export class QAAutoHardwareMcpServer {
         }
 
         return { content };
+      }
+    );
+
+    // arm-batch-tap: Execute multiple calibrated taps in one low-latency RPC call
+    mcpServer.registerTool(
+      'arm-batch-tap',
+      {
+        description:
+          'Execute an ordered batch of (X, Y) taps with optional near-edge park in a single RPC call for high-throughput mnemonic & PIN entry.',
+        inputSchema: armBatchTapSchema,
+      },
+      async (args) => {
+        sendMcpLog({
+          type: 'request',
+          action: 'arm-batch-tap',
+          detail: `${args.taps.length} taps${args.parkAfter ? ` + park(${args.parkAfter.x},${args.parkAfter.y})` : ''}`,
+        });
+        const result = await executeArmBatchTap(args, this.httpRequest);
+        sendMcpLog({
+          type: result.success ? 'response' : 'error',
+          action: 'arm-batch-tap',
+          detail: result.message,
+        });
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify(result, null, 2),
+            },
+          ],
+        };
       }
     );
 
@@ -511,6 +557,163 @@ export class QAAutoHardwareMcpServer {
       }
     );
 
+    // ========================================================================
+    // Real-time Visual OCR & Closed-Loop Navigation Tools
+    // ========================================================================
+
+    mcpServer.registerTool(
+      'ocr-scan',
+      {
+        description:
+          'Run a real-time (~100ms) full-screen OCR scan returning all detected text boxes, pixel centers, calibrated physical arm coordinates, current arm position, classified page state, and suggested back/recovery action.',
+        inputSchema: ocrScanSchema,
+      },
+      async (args) => {
+        sendMcpLog({ type: 'request', action: 'ocr-scan', detail: `device=${args.deviceTestSetId ?? 'neo'}` });
+        const { output, frame } = await executeOcrScan(args);
+        sendMcpLog({
+          type: output.success ? 'response' : 'error',
+          action: 'ocr-scan',
+          detail: output.message,
+        });
+        const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+          { type: 'text' as const, text: JSON.stringify(output, null, 2) },
+        ];
+        if (frame) {
+          content.push({ type: 'image' as const, data: frame, mimeType: 'image/jpeg' });
+        }
+        return { content };
+      }
+    );
+
+    mcpServer.registerTool(
+      'wait-for-text',
+      {
+        description:
+          'Poll real-time OCR until any of the target texts appears on the device screen (replaces fixed delays). Returns the matched text box, pixel/arm coordinates, and page state.',
+        inputSchema: waitForTextSchema,
+      },
+      async (args) => {
+        sendMcpLog({ type: 'request', action: 'wait-for-text', detail: `targets=[${args.targets.join(', ')}]` });
+        const { output, frame } = await executeWaitForText(args);
+        sendMcpLog({
+          type: output.success ? 'response' : 'error',
+          action: 'wait-for-text',
+          detail: output.message,
+        });
+        const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+          { type: 'text' as const, text: JSON.stringify(output, null, 2) },
+        ];
+        if (frame) {
+          content.push({ type: 'image' as const, data: frame, mimeType: 'image/jpeg' });
+        }
+        return { content };
+      }
+    );
+
+    mcpServer.registerTool(
+      'click-text',
+      {
+        description:
+          'Locate target UI text via real-time OCR, click its mapped arm coordinate, verify the screen reacted (retrying missed taps), and optionally auto-navigate back if an unexpected page was opened.',
+        inputSchema: clickTextSchema,
+      },
+      async (args) => {
+        sendMcpLog({ type: 'request', action: 'click-text', detail: `targets=[${args.targets.join(', ')}]` });
+        const { output, frame } = await executeClickText(args, this.httpRequest);
+        sendMcpLog({
+          type: output.success ? 'response' : 'error',
+          action: 'click-text',
+          detail: output.message,
+        });
+        const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+          { type: 'text' as const, text: JSON.stringify(output, null, 2) },
+        ];
+        if (frame) {
+          content.push({ type: 'image' as const, data: frame, mimeType: 'image/jpeg' });
+        }
+        return { content };
+      }
+    );
+
+    mcpServer.registerTool(
+      'navigate-back',
+      {
+        description:
+          'Recover from a wrong tap or unexpected page by scanning the screen with OCR to locate the best back/cancel/close/retry button (or top-left back icon), clicking it, and verifying the screen transitioned.',
+        inputSchema: navigateBackSchema,
+      },
+      async (args) => {
+        sendMcpLog({ type: 'request', action: 'navigate-back', detail: `device=${args.deviceTestSetId ?? 'neo'}` });
+        const { output, frame } = await executeNavigateBack(args, this.httpRequest);
+        sendMcpLog({
+          type: output.success ? 'response' : 'error',
+          action: 'navigate-back',
+          detail: output.message,
+        });
+        const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+          { type: 'text' as const, text: JSON.stringify(output, null, 2) },
+        ];
+        if (frame) {
+          content.push({ type: 'image' as const, data: frame, mimeType: 'image/jpeg' });
+        }
+        return { content };
+      }
+    );
+
+    mcpServer.registerTool(
+      'auto-align-view',
+      {
+        description:
+          'Safely probe horizontally at Z=0 while running real-time OCR to measure px/mm scale and automatically center the device screen in the camera frame.',
+        inputSchema: autoAlignViewSchema,
+      },
+      async (args) => {
+        sendMcpLog({ type: 'request', action: 'auto-align-view', detail: `device=${args.deviceTestSetId ?? 'neo'}` });
+        const { output, frame } = await executeAutoAlignView(args, this.httpRequest);
+        sendMcpLog({
+          type: output.success ? 'response' : 'error',
+          action: 'auto-align-view',
+          detail: output.message,
+        });
+        const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+          { type: 'text' as const, text: JSON.stringify(output, null, 2) },
+        ];
+        if (frame) {
+          content.push({ type: 'image' as const, data: frame, mimeType: 'image/jpeg' });
+        }
+        return { content };
+      }
+    );
+
+    // calibrate-homography: Fit and save 4-point Homography calibration into live CameraPanel HUD
+    mcpServer.registerTool(
+      'calibrate-homography',
+      {
+        description:
+          'Fit and persist a 4-point planar Homography calibration (1080x1920 pixel <-> arm mm) and push it to the live CameraPanel HUD.',
+        inputSchema: calibrateHomographySchema,
+      },
+      async (args) => {
+        sendMcpLog({
+          type: 'request',
+          action: 'calibrate-homography',
+          detail: args.clear
+            ? `clear ${args.deviceTestSetId ?? 'neo'}`
+            : `${args.deviceTestSetId ?? 'neo'} (${args.pairs?.length ?? 0} pts)`,
+        });
+        const output = await executeCalibrateHomography(args);
+        sendMcpLog({
+          type: output.success ? 'response' : 'error',
+          action: 'calibrate-homography',
+          detail: output.message,
+        });
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify(output, null, 2) }],
+        };
+      }
+    );
+
   }
 
   /**
@@ -574,9 +777,11 @@ export class QAAutoHardwareMcpServer {
       }
 
       // Create new transport for new session
+      let initializedSessionId: string | undefined;
       transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (newSessionId) => {
+          initializedSessionId = newSessionId;
           sendMcpLog({ type: 'info', action: 'session', detail: `Streamable HTTP connected: ${newSessionId.slice(0, 8)}...` });
           this.streamableTransports.set(newSessionId, transport!);
         },
@@ -584,9 +789,10 @@ export class QAAutoHardwareMcpServer {
 
       // Clean up on close
       transport.onclose = () => {
-        if (sessionId) {
-          this.streamableTransports.delete(sessionId);
-          sendMcpLog({ type: 'info', action: 'session', detail: `Streamable HTTP disconnected: ${sessionId.slice(0, 8)}...` });
+        const closedSessionId = initializedSessionId ?? sessionId;
+        if (closedSessionId) {
+          this.streamableTransports.delete(closedSessionId);
+          sendMcpLog({ type: 'info', action: 'session', detail: `Streamable HTTP disconnected: ${closedSessionId.slice(0, 8)}...` });
         }
       };
 

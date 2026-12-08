@@ -12,7 +12,11 @@ import {
   delay,
   ARM_CONFIG,
 } from '../state';
-import { executeDeviceAction, type DeviceAction } from '../deviceActionRuntime';
+import {
+  executeDeviceAction,
+  type CustomSlideCoords,
+  type DeviceAction,
+} from '../deviceActionRuntime';
 
 export const deviceActionSchema = z.enum(['confirm', 'cancel', 'slide']);
 
@@ -21,6 +25,33 @@ export const confirmActionSchema = z.object({
   action: deviceActionSchema.describe(
     'The action to perform: "confirm" to click confirm, "cancel" to click cancel, "slide" to perform the slide-to-confirm gesture'
   ),
+  fromX: z
+    .number()
+    .min(0)
+    .optional()
+    .describe('Optional calibrated start X (mm) for "slide" action'),
+  fromY: z
+    .number()
+    .min(0)
+    .optional()
+    .describe('Optional calibrated start Y (mm) for "slide" action'),
+  toX: z
+    .number()
+    .min(0)
+    .optional()
+    .describe('Optional calibrated end X (mm) for "slide" action'),
+  toY: z
+    .number()
+    .min(0)
+    .optional()
+    .describe('Optional calibrated end Y (mm) for "slide" action'),
+  swipeSegments: z
+    .number()
+    .int()
+    .min(1)
+    .max(12)
+    .optional()
+    .describe('Optional swipe segment count for "slide" action (default: 1 for custom coords)'),
   returnFrame: z
     .boolean()
     .optional()
@@ -40,7 +71,8 @@ export interface ConfirmActionOutput {
 
 export async function performDeviceAction(
   action: DeviceAction,
-  httpRequest: (url: string) => Promise<string>
+  httpRequest: (url: string) => Promise<string>,
+  customSlide?: CustomSlideCoords
 ): Promise<{
   message: string;
   position: { x: number; y: number };
@@ -55,11 +87,17 @@ export async function performDeviceAction(
       })
     );
   };
-  const result = await executeDeviceAction(action, send, delay, {
-    clickDelay: ARM_CONFIG.clickDelay,
-    zUp: ARM_CONFIG.zUp,
-    defaultZDepth: ARM_CONFIG.defaultZDepth,
-  });
+  const result = await executeDeviceAction(
+    action,
+    send,
+    delay,
+    {
+      clickDelay: ARM_CONFIG.clickDelay,
+      zUp: ARM_CONFIG.zUp,
+      defaultZDepth: ARM_CONFIG.defaultZDepth,
+    },
+    customSlide
+  );
   updateArmState({
     currentX: result.x,
     currentY: result.y,
@@ -91,7 +129,21 @@ export async function executeConfirmAction(
   }
 
   try {
-    const actionResult = await performDeviceAction(input.action, httpRequest);
+    const customSlide: CustomSlideCoords | undefined =
+      input.action === 'slide' &&
+      input.fromX !== undefined &&
+      input.fromY !== undefined &&
+      input.toX !== undefined &&
+      input.toY !== undefined
+        ? {
+            fromX: input.fromX,
+            fromY: input.fromY,
+            toX: input.toX,
+            toY: input.toY,
+            swipeSegments: input.swipeSegments,
+          }
+        : undefined;
+    const actionResult = await performDeviceAction(input.action, httpRequest, customSlide);
 
     // Wait a bit for device to process
     await delay(500);

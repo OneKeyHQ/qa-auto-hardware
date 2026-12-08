@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """
-Run PP-OCRv6 ONNX detection/recognition on a single image.
+Run PP-OCRv6 ONNX detection/recognition directly via onnxruntime.
 
 Input JSON (stdin line):
 {
   "imageDataUrl": "data:image/jpeg;base64,...",
-  "layoutHint": "mnemonic" | "verify-options" | "verify-number" | "generic",  # optional
+  "layoutHint": "mnemonic" | "verify-options" | "verify-number" | "generic" | "screen-scan",  # optional
   "expectedWordCount": 12 | 18 | 20 | 24 | 33,  # optional
+  "recVariantCount": 1..4,  # optional (adaptive refinement upper bound)
   "wordlistHint": "bip39" | "slip39"  # optional, which closed wordlist the flow uses
 }
 
 Output JSON (stdout line):
 {
   "text": "...",
-  "confidence": 0,
-  "elapsedMs": 123,
+  "confidence": 98.5,
+  "elapsedMs": 65,
   "inputWidth": 680,
   "inputHeight": 1110,
-  "mode": "mnemonic-grid" | "generic-lines" | "verify-number-det-rec" | "verify-number-fallback"
+  "mode": "mnemonic-grid" | "generic-lines" | "verify-number-det-rec" | "verify-options-det-rec" | "screen-scan" | "verify-number-fallback",
+  "model": "PP-OCRv6_small_rec_onnx",
+  "boxes": [{ "text": "...", "confidence": 99.1, "x": 10, "y": 20, "w": 120, "h": 32 }]
 }
 """
 
@@ -26,7 +29,6 @@ from __future__ import annotations
 import argparse
 import base64
 import io
-import inspect
 import json
 import os
 from pathlib import Path
@@ -36,30 +38,34 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-# Avoid startup network probe in offline/limited environments.
-os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-# Keep matplotlib cache in writable temp dir to avoid noisy warnings/startup rebuild.
+# Keep matplotlib cache in writable temp dir if any transitive tool touches it.
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
 import cv2
 import numpy as np
+import onnxruntime as ort
 from PIL import Image
 import yaml
 
-from paddleocr import PaddleOCR, TextRecognition
+try:
+  import pyclipper
+  from shapely.geometry import Polygon
+  HAS_POLY_UNCLIP = True
+except ImportError:
+  HAS_POLY_UNCLIP = False
 
-REC_MODEL_DIR_NAME = "PP-OCRv6_medium_rec_onnx"
-DET_MODEL_DIR_NAME = "PP-OCRv6_medium_det_onnx"
-DEFAULT_REC_MODEL_NAME = "PP-OCRv6_medium_rec"
-DEFAULT_DET_MODEL_NAME = "PP-OCRv6_medium_det"
-OCR_ENGINE = "onnxruntime"
+# Default fast realtime models (auto-fallback to medium if small is absent).
+FAST_REC_MODEL_DIR_NAME = "PP-OCRv6_small_rec_onnx"
+FAST_DET_MODEL_DIR_NAME = "PP-OCRv6_small_det_onnx"
+ACCURATE_REC_MODEL_DIR_NAME = "PP-OCRv6_medium_rec_onnx"
+ACCURATE_DET_MODEL_DIR_NAME = "PP-OCRv6_medium_det_onnx"
 
-# Bump when tuning recognition; the Electron main process logs it at startup so
-# a stale (pre-restart) OCR server is immediately visible.
-SCRIPT_VERSION = "2026-07-03.4-blue-channel"
+# Bump when tuning recognition; Electron logs it at startup.
+SCRIPT_VERSION = "2026-12-02.1-direct-ort-small-batch"
 
-MODEL_CACHE: Dict[str, Tuple[Any, Any, Any, List[str]]] = {}
-VERIFY_NUMBER_OCR: Optional[PaddleOCR] = None
+REC_MODEL_CACHE: Dict[str, "DirectOnnxTextRecognizer"] = {}
+DET_MODEL_CACHE: Dict[str, "DirectOnnxTextDetector"] = {}
+REFINE_REC_UNAVAILABLE = False
 
 # Closed wordlists for mnemonic recognition. BIP39 (2048 words) and SLIP39
 # (1024 words) are distinct lists — never mix them; the renderer says which
@@ -68,6 +74,20 @@ Lexicon = Tuple[frozenset, Dict[int, List[str]]]
 LEXICON_FILES = {"bip39": "bip39_english.txt", "slip39": "slip39_english.txt"}
 LEXICON_MIN_WORDS = {"bip39": 2048, "slip39": 1024}
 LEXICON_CACHE: Dict[str, Optional[Lexicon]] = {}
+
+# Per-scene charset masks applied directly over CTC output probabilities.
+CHARSET_MASK_PATTERNS = {
+  "letters": re.compile(r"[A-Za-z ]"),
+  "alnum-index": re.compile(r"[A-Za-z0-9.# ]"),
+}
+CHARSET_MASK_CACHE: Dict[Tuple[str, int], Optional[np.ndarray]] = {}
+
+# Supported mnemonic grid layouts: word_count -> row_count
+MNEMONIC_GRID_WORD_COUNTS = {12: 6, 18: 9, 20: 10, 24: 12}
+
+CROP_PAD_X_LEFT = 2   # left padding (small — number labels sit here)
+CROP_PAD_X_RIGHT = 8  # right padding (larger — trailing chars are most often clipped here)
+CROP_PAD_Y = 2        # vertical padding (small — avoids row bleed in dense 24-word grids)
 
 
 def read_int_env(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -87,6 +107,12 @@ MAX_IMAGE_SIDE = read_int_env(
   minimum=512,
   maximum=4096,
 )
+DET_MAX_SIDE = read_int_env(
+  "QA_AUTO_HW_OCR_DET_MAX_SIDE",
+  default=736,
+  minimum=320,
+  maximum=1600,
+)
 CPU_THREADS = read_int_env(
   "QA_AUTO_HW_OCR_CPU_THREADS",
   default=4,
@@ -99,7 +125,12 @@ REC_VARIANT_COUNT = read_int_env(
   minimum=1,
   maximum=4,
 )
-
+REC_BATCH_CHUNK_SIZE = read_int_env(
+  "QA_AUTO_HW_OCR_REC_BATCH_SIZE",
+  default=16,
+  minimum=1,
+  maximum=64,
+)
 
 try:
   RESAMPLE_BICUBIC = Image.Resampling.BICUBIC
@@ -107,57 +138,81 @@ except AttributeError:
   RESAMPLE_BICUBIC = Image.BICUBIC
 
 
-def resolve_model_dir(default_name: str, env_keys: Sequence[str]) -> Path:
-  override = ""
+def _model_dir_is_valid(path: Path) -> bool:
+  return (
+    path.exists()
+    and (path / "inference.onnx").exists()
+    and (path / "inference.yml").exists()
+  )
+
+
+def _search_model_dir(dir_name: str) -> Optional[Path]:
+  script_root = Path(__file__).resolve().parents[1]
+  candidates = [
+    script_root / "models" / "paddle_ocr" / dir_name,
+    Path.cwd() / "models" / "paddle_ocr" / dir_name,
+  ]
+  for candidate in candidates:
+    if _model_dir_is_valid(candidate):
+      return candidate
+  return None
+
+
+def resolve_model_dir(
+  default_names: Sequence[str],
+  env_keys: Sequence[str],
+) -> Path:
   for key in env_keys:
     value = (os.environ.get(key) or "").strip()
     if value:
-      override = value
-      break
-  if override:
-    path = Path(override).expanduser().resolve()
-    if path.exists():
-      return path
+      path = Path(value).expanduser().resolve()
+      if _model_dir_is_valid(path):
+        return path
 
-  script_root = Path(__file__).resolve().parents[1]
-  candidates = [
-    script_root / "models" / "paddle_ocr" / default_name,
-    Path.cwd() / "models" / "paddle_ocr" / default_name,
-  ]
-  for candidate in candidates:
-    if candidate.exists():
-      return candidate
+  checked: List[str] = []
+  for name in default_names:
+    found = _search_model_dir(name)
+    if found is not None:
+      return found
+    checked.append(name)
 
   raise FileNotFoundError(
-    f"{default_name} not found. Checked: "
-    + ", ".join(str(c) for c in candidates)
-    + f". You can set one of: {', '.join(env_keys)}."
+    f"No valid ONNX model found among {checked}. "
+    f"You can set one of: {', '.join(env_keys)}."
   )
 
 
-def resolve_en_model_dir() -> Path:
+def resolve_rec_model_dir() -> Path:
   return resolve_model_dir(
-    default_name=REC_MODEL_DIR_NAME,
-    env_keys=["QA_AUTO_HW_OCR_MODEL_DIR", "QA_AUTO_HW_EN_OCR_MODEL_DIR"],
-  )
-
-
-def resolve_multi_rec_model_dir() -> Path:
-  return resolve_model_dir(
-    default_name=REC_MODEL_DIR_NAME,
+    default_names=[FAST_REC_MODEL_DIR_NAME, ACCURATE_REC_MODEL_DIR_NAME],
     env_keys=[
-      "QA_AUTO_HW_OCR_MULTI_REC_MODEL_DIR",
       "QA_AUTO_HW_OCR_MODEL_DIR",
       "QA_AUTO_HW_EN_OCR_MODEL_DIR",
+      "QA_AUTO_HW_OCR_MULTI_REC_MODEL_DIR",
     ],
   )
 
 
 def resolve_det_model_dir() -> Path:
   return resolve_model_dir(
-    default_name=DET_MODEL_DIR_NAME,
+    default_names=[FAST_DET_MODEL_DIR_NAME, ACCURATE_DET_MODEL_DIR_NAME],
     env_keys=["QA_AUTO_HW_OCR_DET_MODEL_DIR"],
   )
+
+
+def resolve_refine_rec_model_dir(primary_dir: Path) -> Optional[Path]:
+  """Optional higher-accuracy rec model (medium) used only for low-confidence crops."""
+  override = (os.environ.get("QA_AUTO_HW_OCR_REFINE_MODEL_DIR") or "").strip()
+  if override:
+    path = Path(override).expanduser().resolve()
+    if _model_dir_is_valid(path) and path != primary_dir.resolve():
+      return path
+    return None
+
+  medium = _search_model_dir(ACCURATE_REC_MODEL_DIR_NAME)
+  if medium is not None and medium.resolve() != primary_dir.resolve():
+    return medium
+  return None
 
 
 def decode_data_url(data_url_or_base64: str) -> Image.Image:
@@ -189,118 +244,318 @@ def load_charset(model_dir: Path) -> List[str]:
   chars = data["PostProcess"]["character_dict"]
   if not isinstance(chars, list):
     raise ValueError(f"Unexpected character_dict format in {yml_path}")
-  return [str(x) for x in chars]
+  # PaddleOCR CTCLabelDecode appends space (" ") as the final class after character_dict.
+  return [str(x) for x in chars] + [" "]
 
 
-def load_model_name(model_dir: Path, default_name: str) -> str:
+def load_det_postprocess_config(model_dir: Path) -> Tuple[float, float, float, int]:
   yml_path = model_dir / "inference.yml"
   try:
     data = yaml.safe_load(yml_path.read_text(encoding="utf-8"))
-    model_name = data.get("Global", {}).get("model_name")
-    return str(model_name) if model_name else default_name
+    post = data.get("PostProcess") or {}
+    thresh = float(post.get("thresh", 0.2))
+    box_thresh = float(post.get("box_thresh", 0.45))
+    unclip_ratio = float(post.get("unclip_ratio", 1.4))
+    max_candidates = int(post.get("max_candidates", 1000))
+    return thresh, box_thresh, unclip_ratio, min(max_candidates, 1000)
   except Exception:
-    return default_name
+    return 0.2, 0.45, 1.4, 1000
 
 
-class OnnxTextRecognizer:
+def _create_ort_session(onnx_path: Path) -> ort.InferenceSession:
+  opts = ort.SessionOptions()
+  opts.intra_op_num_threads = CPU_THREADS
+  opts.inter_op_num_threads = 1
+  opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+  opts.log_severity_level = 3
+  return ort.InferenceSession(
+    str(onnx_path),
+    sess_options=opts,
+    providers=["CPUExecutionProvider"],
+  )
+
+
+def build_charset_mask(charset: Sequence[str], mask_name: str) -> Optional[np.ndarray]:
+  """Boolean mask over CTC classes (blank + charset) allowing only mask_name chars."""
+  pattern = CHARSET_MASK_PATTERNS.get(mask_name)
+  if pattern is None:
+    return None
+  cache_key = (mask_name, id(charset))
+  cached = CHARSET_MASK_CACHE.get(cache_key)
+  if cached is not None:
+    return cached
+
+  mask = np.zeros(len(charset) + 1, dtype=bool)
+  mask[0] = True  # CTC blank must stay decodable
+  for pos, char in enumerate(charset):
+    if pattern.fullmatch(char):
+      mask[pos + 1] = True
+  CHARSET_MASK_CACHE[cache_key] = mask
+  return mask
+
+
+def decode_ctc(
+  logits: np.ndarray,
+  charset: Sequence[str],
+  allowed_mask: Optional[np.ndarray] = None,
+) -> Tuple[str, float]:
+  if allowed_mask is not None and allowed_mask.shape[0] == logits.shape[1]:
+    # Probabilities are >= 0, so -1 reliably excludes disallowed classes.
+    logits = np.where(allowed_mask[None, :], logits, -1.0)
+  idxs = logits.argmax(axis=1)
+  confs = logits.max(axis=1)
+  chars: List[str] = []
+  scores: List[float] = []
+  prev = -1
+  for idx, conf in zip(idxs, confs):
+    i = int(idx)
+    if i == 0:
+      prev = i
+      continue
+    if i == prev:
+      continue
+    char_pos = i - 1
+    if 0 <= char_pos < len(charset):
+      chars.append(charset[char_pos])
+      scores.append(float(conf))
+    prev = i
+  text = "".join(chars)
+  score = float(statistics.mean(scores)) if scores else 0.0
+  return text, score
+
+
+class DirectOnnxTextRecognizer:
+  """Direct ONNX Runtime batch recognizer matching PP-OCRv6 preprocessing/CTC decode."""
+
+  IMG_H = 48
+  DEFAULT_W = 320
+  MAX_W = 1280
+
   def __init__(self, model_dir: Path):
     model_file = model_dir / "inference.onnx"
     if not model_file.exists():
       raise FileNotFoundError(
         f"Model files missing in {model_dir}. Expected {model_file.name}."
       )
-    self.model = TextRecognition(
-      model_name=load_model_name(model_dir, DEFAULT_REC_MODEL_NAME),
-      model_dir=str(model_dir),
-      engine=OCR_ENGINE,
+    self.model_dir = model_dir
+    self.model_name = model_dir.name
+    self.session = _create_ort_session(model_file)
+    self.input_name = self.session.get_inputs()[0].name
+    self.output_name = self.session.get_outputs()[0].name
+    self.charset = load_charset(model_dir)
+    out_dim = self.session.get_outputs()[0].shape[-1]
+    if isinstance(out_dim, int) and out_dim == len(self.charset):
+      # Compatibility guard if a model does not include the trailing space class.
+      self.charset = self.charset[:-1]
+
+  def _preprocess_batch(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
+    img_h = self.IMG_H
+    max_wh = self.DEFAULT_W / float(img_h)
+    for crop in crops_bgr:
+      if crop is None or crop.size == 0:
+        continue
+      h, w = crop.shape[:2]
+      if h > 0 and w > 0:
+        max_wh = max(max_wh, w / float(h))
+    img_w = min(self.MAX_W, max(self.DEFAULT_W, int(np.ceil(img_h * max_wh))))
+
+    batch = np.zeros((len(crops_bgr), 3, img_h, img_w), dtype=np.float32)
+    for idx, crop in enumerate(crops_bgr):
+      if crop is None or crop.size == 0:
+        continue
+      h, w = crop.shape[:2]
+      if h <= 0 or w <= 0:
+        continue
+      resized_w = min(img_w, max(1, int(np.ceil(img_h * w / float(h)))))
+      resized = cv2.resize(crop, (resized_w, img_h), interpolation=cv2.INTER_LINEAR)
+      norm = resized.astype(np.float32).transpose((2, 0, 1)) / 255.0
+      norm = (norm - 0.5) / 0.5
+      batch[idx, :, :, :resized_w] = norm
+    return batch
+
+  def recognize_batch_logits(self, crops_bgr: Sequence[np.ndarray]) -> List[np.ndarray]:
+    if not crops_bgr:
+      return []
+    outputs: List[np.ndarray] = []
+    for start in range(0, len(crops_bgr), REC_BATCH_CHUNK_SIZE):
+      chunk = crops_bgr[start : start + REC_BATCH_CHUNK_SIZE]
+      arr = self._preprocess_batch(chunk)
+      probs = self.session.run([self.output_name], {self.input_name: arr})[0]
+      for i in range(probs.shape[0]):
+        outputs.append(probs[i])
+    return outputs
+
+  def recognize_batch(
+    self,
+    crops_bgr: Sequence[np.ndarray],
+    allowed_mask: Optional[np.ndarray] = None,
+  ) -> List[Tuple[str, float]]:
+    logits_list = self.recognize_batch_logits(crops_bgr)
+    return [decode_ctc(logits, self.charset, allowed_mask) for logits in logits_list]
+
+  def warmup(self) -> None:
+    dummy = np.zeros((self.IMG_H, 160, 3), dtype=np.uint8)
+    self.recognize_batch([dummy])
+
+
+class DirectOnnxTextDetector:
+  """Direct ONNX Runtime DBNet detector matching PP-OCRv6 det preprocessing/postprocessing."""
+
+  MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
+  STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
+
+  def __init__(self, model_dir: Path):
+    model_file = model_dir / "inference.onnx"
+    if not model_file.exists():
+      raise FileNotFoundError(
+        f"Det model files missing in {model_dir}. Expected {model_file.name}."
+      )
+    self.model_dir = model_dir
+    self.model_name = model_dir.name
+    self.session = _create_ort_session(model_file)
+    self.input_name = self.session.get_inputs()[0].name
+    self.output_name = self.session.get_outputs()[0].name
+    self.thresh, self.box_thresh, self.unclip_ratio, self.max_candidates = (
+      load_det_postprocess_config(model_dir)
     )
 
-  def recognize(self, image_bgr: np.ndarray) -> Tuple[str, float]:
-    result = self.model.predict(image_bgr, batch_size=1)
-    for item in result:
-      if isinstance(item, dict):
-        text = item.get("rec_text")
-        score = item.get("rec_score")
-        if isinstance(text, str):
-          conf = float(score) if isinstance(score, (int, float, np.floating)) else 0.0
-          return text, conf
-    return "", 0.0
+  def _preprocess(
+    self,
+    image_bgr: np.ndarray,
+    limit_side_len: int,
+  ) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
+    h, w = image_bgr.shape[:2]
+    ratio = 1.0
+    if max(h, w) > limit_side_len:
+      ratio = float(limit_side_len) / float(max(h, w))
+    resize_h = max(32, int(round(h * ratio / 32.0)) * 32)
+    resize_w = max(32, int(round(w * ratio / 32.0)) * 32)
+    resized = cv2.resize(image_bgr, (resize_w, resize_h), interpolation=cv2.INTER_LINEAR)
+    img = (resized.astype(np.float32) / 255.0 - self.MEAN) / self.STD
+    tensor = img.transpose((2, 0, 1))[None, :, :, :]
+    return tensor, (h, w, resize_h, resize_w)
+
+  def _unclip(self, points: np.ndarray) -> Optional[np.ndarray]:
+    if HAS_POLY_UNCLIP:
+      poly = Polygon(points)
+      if poly.area <= 0 or poly.length <= 0:
+        return None
+      distance = poly.area * self.unclip_ratio / poly.length
+      offset = pyclipper.PyclipperOffset()
+      offset.AddPath(points, pyclipper.JT_ROUND, pyclipper.ET_CLOSEDPOLYGON)
+      expanded = offset.Execute(distance)
+      if not expanded:
+        return None
+      return np.array(expanded[0], dtype=np.float32)
+
+    # Pure-OpenCV fallback when pyclipper/shapely are not installed.
+    center = points.mean(axis=0, keepdims=True)
+    scale = 1.0 + 0.15 * self.unclip_ratio
+    return center + (points - center) * scale
+
+  def detect(
+    self,
+    image_bgr: np.ndarray,
+    limit_side_len: int = DET_MAX_SIDE,
+  ) -> List[Tuple[int, int, int, int]]:
+    if image_bgr is None or image_bgr.size == 0:
+      return []
+    tensor, (orig_h, orig_w, res_h, res_w) = self._preprocess(image_bgr, limit_side_len)
+    pred = self.session.run([self.output_name], {self.input_name: tensor})[0]
+    prob = pred[0, 0]
+    bitmap = (prob > self.thresh).astype(np.uint8)
+    contours, _ = cv2.findContours(bitmap, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+
+    scale_x = orig_w / float(res_w)
+    scale_y = orig_h / float(res_h)
+    boxes: List[Tuple[int, int, int, int]] = []
+    for contour in contours[: self.max_candidates]:
+      if contour.shape[0] < 3:
+        continue
+      rect = cv2.minAreaRect(contour)
+      if min(rect[1]) < 3:
+        continue
+      points = cv2.boxPoints(rect)
+      xmin = max(0, min(res_w - 1, int(np.floor(points[:, 0].min()))))
+      xmax = max(0, min(res_w - 1, int(np.ceil(points[:, 0].max()))))
+      ymin = max(0, min(res_h - 1, int(np.floor(points[:, 1].min()))))
+      ymax = max(0, min(res_h - 1, int(np.ceil(points[:, 1].max()))))
+      mask = np.zeros((ymax - ymin + 1, xmax - xmin + 1), dtype=np.uint8)
+      shifted = points.copy()
+      shifted[:, 0] -= xmin
+      shifted[:, 1] -= ymin
+      cv2.fillPoly(mask, [np.round(shifted).astype(np.int32)], 1)
+      score = float(cv2.mean(prob[ymin : ymax + 1, xmin : xmax + 1], mask)[0])
+      if score < self.box_thresh:
+        continue
+
+      expanded = self._unclip(points)
+      if expanded is None:
+        continue
+      rect2 = cv2.minAreaRect(expanded)
+      if min(rect2[1]) < 4:
+        continue
+      pts2 = cv2.boxPoints(rect2)
+      pts2[:, 0] = np.clip(pts2[:, 0] * scale_x, 0, orig_w)
+      pts2[:, 1] = np.clip(pts2[:, 1] * scale_y, 0, orig_h)
+      x1 = int(np.floor(pts2[:, 0].min()))
+      y1 = int(np.floor(pts2[:, 1].min()))
+      x2 = int(np.ceil(pts2[:, 0].max()))
+      y2 = int(np.ceil(pts2[:, 1].max()))
+      bw = x2 - x1
+      bh = y2 - y1
+      if bw > 2 and bh > 2:
+        boxes.append((x1, y1, bw, bh))
+
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    return boxes
+
+  def warmup(self) -> None:
+    dummy = np.zeros((160, 320, 3), dtype=np.uint8)
+    self.detect(dummy, limit_side_len=320)
 
 
-def ensure_rec_model(model_dir: Path) -> Tuple[Any, Any, Any, List[str]]:
-  model_key = str(model_dir.resolve())
-  cached = MODEL_CACHE.get(model_key)
+def ensure_rec_model(model_dir: Optional[Path] = None) -> DirectOnnxTextRecognizer:
+  resolved = (model_dir or resolve_rec_model_dir()).resolve()
+  key = str(resolved)
+  cached = REC_MODEL_CACHE.get(key)
   if cached is not None:
     return cached
-
-  predictor = OnnxTextRecognizer(model_dir)
-  input_handle = None
-  output_handle = None
-  charset = load_charset(model_dir)
-  cached = (predictor, input_handle, output_handle, charset)
-  MODEL_CACHE[model_key] = cached
-  return cached
+  model = DirectOnnxTextRecognizer(resolved)
+  REC_MODEL_CACHE[key] = model
+  return model
 
 
-def ensure_verify_number_ocr() -> PaddleOCR:
-  global VERIFY_NUMBER_OCR
-  if VERIFY_NUMBER_OCR is not None:
-    return VERIFY_NUMBER_OCR
-
-  det_dir = resolve_det_model_dir()
-  rec_dir = resolve_multi_rec_model_dir()
-  init_params = inspect.signature(PaddleOCR.__init__).parameters
-
-  kwargs: Dict[str, Any] = {"engine": OCR_ENGINE}
-
-  # PaddleOCR 3.x naming.
-  if "text_detection_model_dir" in init_params:
-    kwargs["text_detection_model_dir"] = str(det_dir)
-    if "text_detection_model_name" in init_params:
-      kwargs["text_detection_model_name"] = load_model_name(det_dir, DEFAULT_DET_MODEL_NAME)
-  else:
-    kwargs["det_model_dir"] = str(det_dir)
-
-  if "text_recognition_model_dir" in init_params:
-    kwargs["text_recognition_model_dir"] = str(rec_dir)
-    if "text_recognition_model_name" in init_params:
-      kwargs["text_recognition_model_name"] = load_model_name(rec_dir, DEFAULT_REC_MODEL_NAME)
-  else:
-    kwargs["rec_model_dir"] = str(rec_dir)
-
-  # Keep current behavior: detect + recognize only.
-  if "use_doc_orientation_classify" in init_params:
-    kwargs["use_doc_orientation_classify"] = False
-  if "use_doc_unwarping" in init_params:
-    kwargs["use_doc_unwarping"] = False
-  if "use_textline_orientation" in init_params:
-    kwargs["use_textline_orientation"] = False
-  elif "use_angle_cls" in init_params:
-    kwargs["use_angle_cls"] = False
-
-  if "show_log" in init_params:
-    kwargs["show_log"] = False
-
-  VERIFY_NUMBER_OCR = PaddleOCR(**kwargs)
-  return VERIFY_NUMBER_OCR
+def ensure_det_model(model_dir: Optional[Path] = None) -> DirectOnnxTextDetector:
+  resolved = (model_dir or resolve_det_model_dir()).resolve()
+  key = str(resolved)
+  cached = DET_MODEL_CACHE.get(key)
+  if cached is not None:
+    return cached
+  model = DirectOnnxTextDetector(resolved)
+  DET_MODEL_CACHE[key] = model
+  return model
 
 
-def preprocess_rec_input(crop_bgr: np.ndarray) -> np.ndarray:
-  target_h = 48
-  target_w = 320
-  h, w = crop_bgr.shape[:2]
-  if h <= 0 or w <= 0:
-    return np.zeros((1, 3, target_h, target_w), dtype=np.float32)
+def ensure_refine_rec_model(primary: DirectOnnxTextRecognizer) -> Optional[DirectOnnxTextRecognizer]:
+  global REFINE_REC_UNAVAILABLE
+  if REFINE_REC_UNAVAILABLE:
+    return None
+  refine_dir = resolve_refine_rec_model_dir(primary.model_dir)
+  if refine_dir is None:
+    REFINE_REC_UNAVAILABLE = True
+    return None
+  try:
+    return ensure_rec_model(refine_dir)
+  except Exception:
+    REFINE_REC_UNAVAILABLE = True
+    return None
 
-  new_w = min(target_w, max(1, int(round(target_h * w / float(h)))))
-  resized = cv2.resize(crop_bgr, (new_w, target_h), interpolation=cv2.INTER_CUBIC)
-  canvas = np.zeros((target_h, target_w, 3), dtype=np.float32)
-  canvas[:, :new_w, :] = resized.astype(np.float32) / 255.0
-  canvas = (canvas - 0.5) / 0.5
-  return canvas.transpose(2, 0, 1)[None, :]
 
-
-def build_rec_crop_variants(crop_bgr: np.ndarray, variant_count: int = REC_VARIANT_COUNT) -> List[np.ndarray]:
+def build_rec_crop_variants(
+  crop_bgr: np.ndarray,
+  variant_count: int = REC_VARIANT_COUNT,
+) -> List[np.ndarray]:
   variants = [crop_bgr]
   safe_variant_count = max(1, min(4, int(variant_count)))
   if safe_variant_count <= 1 or crop_bgr.size == 0:
@@ -331,10 +586,7 @@ def build_rec_crop_variants(crop_bgr: np.ndarray, variant_count: int = REC_VARIA
 
 
 def load_lexicon(name: str) -> Optional[Lexicon]:
-  """Loads a wordlist (scripts/{bip39,slip39}_english.txt) once, keyed by name.
-
-  Returns (word_set, words_by_length) or None when the file is unavailable.
-  """
+  """Loads a wordlist (scripts/{bip39,slip39}_english.txt) once, keyed by name."""
   if name in LEXICON_CACHE:
     return LEXICON_CACHE[name]
 
@@ -388,9 +640,7 @@ def within_one_edit(a: str, b: str) -> bool:
   return True
 
 
-def lexicon_has_near_match(
-  lexicon: Lexicon, token: str
-) -> bool:
+def lexicon_has_near_match(lexicon: Lexicon, token: str) -> bool:
   _, by_length = lexicon
   for length in (len(token) - 1, len(token), len(token) + 1):
     for word in by_length.get(length, ()):
@@ -399,11 +649,21 @@ def lexicon_has_near_match(
   return False
 
 
+def extract_alpha_token(text: str) -> str:
+  tokens = re.findall(r"[A-Za-z]+", text.lower())
+  if not tokens:
+    return ""
+  return max(tokens, key=len)
+
+
 def score_rec_text(
   text: str,
   conf: float,
   lexicon: Optional[Lexicon] = None,
 ) -> float:
+  if lexicon is None:
+    return conf + (0.05 if text.strip() else -0.25)
+
   token = extract_alpha_token(text)
   score = conf
   if 3 <= len(token) <= 8:
@@ -417,10 +677,8 @@ def score_rec_text(
   if len(alpha_tokens) > 1:
     score -= 0.04 * (len(alpha_tokens) - 1)
 
-  # Closed-vocabulary bonus: mnemonic/verify words always come from the selected
-  # wordlist, so prefer the variant whose decode lands in (or near) that list.
-  if lexicon is not None and token:
-    words, _ = lexicon
+  words, _ = lexicon
+  if token:
     if token in words:
       score += 0.25
     elif lexicon_has_near_match(lexicon, token):
@@ -430,123 +688,104 @@ def score_rec_text(
   return score
 
 
-# Per-scene charset masks. Restricting the CTC decode to characters that can
-# actually appear kills digit/letter confusions (0/O, 1/l) at the source:
-# - "letters": mnemonic words / verify options. Pure letters on both devices
-#   (pro is all-lowercase, pro2 capitalizes the first letter on verify pages),
-#   so [A-Za-z] covers both; the index digits come from row order, not OCR.
-# - "alnum-index": index/number regions and generic text ("1." style indices up
-#   to 33, "#N" markers) — letters, digits and the few separators that occur.
-CHARSET_MASK_PATTERNS = {
-  "letters": re.compile(r"[A-Za-z ]"),
-  "alnum-index": re.compile(r"[A-Za-z0-9.# ]"),
-}
-CHARSET_MASK_CACHE: Dict[Tuple[str, int], Optional[np.ndarray]] = {}
-
-
-def build_charset_mask(charset: Sequence[str], mask_name: str) -> Optional[np.ndarray]:
-  """Boolean mask over CTC classes (blank + charset) allowing only mask_name chars.
-
-  Charset lists are cached per model in MODEL_CACHE, so id() is a stable key.
-  """
-  pattern = CHARSET_MASK_PATTERNS.get(mask_name)
-  if pattern is None:
-    return None
-  cache_key = (mask_name, id(charset))
-  cached = CHARSET_MASK_CACHE.get(cache_key)
-  if cached is not None:
-    return cached
-
-  mask = np.zeros(len(charset) + 1, dtype=bool)
-  mask[0] = True  # CTC blank must stay decodable
-  for pos, char in enumerate(charset):
-    if pattern.fullmatch(char):
-      mask[pos + 1] = True
-  CHARSET_MASK_CACHE[cache_key] = mask
-  return mask
-
-
-def decode_ctc(
-  logits: np.ndarray,
-  charset: Sequence[str],
-  allowed_mask: Optional[np.ndarray] = None,
-) -> Tuple[str, float]:
-  if allowed_mask is not None and allowed_mask.shape[0] == logits.shape[1]:
-    # Probabilities are >= 0, so -1 reliably excludes disallowed classes.
-    logits = np.where(allowed_mask[None, :], logits, -1.0)
-  idxs = logits.argmax(axis=1)
-  confs = logits.max(axis=1)
-  chars: List[str] = []
-  scores: List[float] = []
-  prev = -1
-  for idx, conf in zip(idxs, confs):
-    i = int(idx)
-    if i == 0:
-      prev = i
-      continue
-    if i == prev:
-      continue
-    char_pos = i - 1
-    if 0 <= char_pos < len(charset):
-      chars.append(charset[char_pos])
-      scores.append(float(conf))
-    prev = i
-  text = "".join(chars)
-  score = float(statistics.mean(scores)) if scores else 0.0
-  return text, score
-
-
-CROP_PAD_X_LEFT = 2   # left padding (small — number labels sit here)
-CROP_PAD_X_RIGHT = 8  # right padding (larger — trailing chars are most often clipped here)
-CROP_PAD_Y = 2        # vertical padding (small — avoids row bleed in dense 24-word grids)
-
-
-def recognize_crop(
+def crop_box_padded(
   image_bgr: np.ndarray,
   box: Tuple[int, int, int, int],
-  predictor: Any,
-  input_handle: Any,
-  output_handle: Any,
-  charset: Sequence[str],
-  variant_count: int = REC_VARIANT_COUNT,
-  lexicon: Optional[Lexicon] = None,
-  charset_mask: Optional[np.ndarray] = None,
-) -> Tuple[str, float]:
+) -> np.ndarray:
   x, y, w, h = box
   h_img, w_img = image_bgr.shape[:2]
   x1 = max(0, x - CROP_PAD_X_LEFT)
   y1 = max(0, y - CROP_PAD_Y)
   x2 = min(w_img, x + w + CROP_PAD_X_RIGHT)
   y2 = min(h_img, y + h + CROP_PAD_Y)
-  crop = image_bgr[y1:y2, x1:x2]
-  best_text = ""
-  best_conf = 0.0
-  best_score = float("-inf")
+  return image_bgr[y1:y2, x1:x2]
 
-  for variant in build_rec_crop_variants(crop, variant_count):
-    if isinstance(predictor, OnnxTextRecognizer):
-      text, conf = predictor.recognize(variant)
+
+def recognize_crops_adaptive(
+  image_bgr: np.ndarray,
+  boxes: Sequence[Tuple[int, int, int, int]],
+  rec_model: DirectOnnxTextRecognizer,
+  mask_name: Optional[str] = None,
+  lexicon: Optional[Lexicon] = None,
+  variant_count: int = REC_VARIANT_COUNT,
+  allow_medium_refine: bool = True,
+  allow_letters_crosscheck: bool = False,
+) -> List[Tuple[str, float]]:
+  """Fast batch recognition followed by selective refinement only on suspect crops."""
+  if not boxes:
+    return []
+
+  crops = [crop_box_padded(image_bgr, box) for box in boxes]
+  primary_mask = build_charset_mask(rec_model.charset, mask_name) if mask_name else None
+  raw_logits = rec_model.recognize_batch_logits(crops)
+  results: List[Tuple[str, float]] = [
+    decode_ctc(logits, rec_model.charset, primary_mask)
+    for logits in raw_logits
+  ]
+
+  # Only when grid row order supplies the word index (allow_letters_crosscheck=True),
+  # cross-check letters-only decode on the same logits when the initial token misses lexicon.
+  if allow_letters_crosscheck and lexicon is not None and mask_name == "alnum-index":
+    letters_mask = build_charset_mask(rec_model.charset, "letters")
+    words_set, _ = lexicon
+    for idx, (text, conf) in enumerate(results):
+      token = extract_alpha_token(text)
+      if token and token in words_set:
+        continue
+      alt_text, alt_conf = decode_ctc(raw_logits[idx], rec_model.charset, letters_mask)
+      if score_rec_text(alt_text, alt_conf, lexicon) > score_rec_text(text, conf, lexicon):
+        results[idx] = (alt_text, alt_conf)
+
+  # Identify only suspect crops needing refinement (variants and/or medium model).
+  suspect_indices: List[int] = []
+  words_set = lexicon[0] if lexicon is not None else None
+  for idx, (text, conf) in enumerate(results):
+    if words_set is not None:
+      token = extract_alpha_token(text)
+      if (not token) or (token not in words_set) or (conf < 0.78):
+        suspect_indices.append(idx)
     else:
-      arr = preprocess_rec_input(variant)
-      input_handle.reshape(arr.shape)
-      input_handle.copy_from_cpu(arr)
-      predictor.run()
-      out = output_handle.copy_to_cpu()[0]
-      text, conf = decode_ctc(out, charset, charset_mask)
-    score = score_rec_text(text, conf, lexicon)
-    if score > best_score:
-      best_text = text
-      best_conf = conf
-      best_score = score
+      if (not text.strip()) or (conf < 0.80):
+        suspect_indices.append(idx)
 
-  return best_text, best_conf
+  if not suspect_indices:
+    return results
 
+  refine_model = ensure_refine_rec_model(rec_model) if allow_medium_refine else None
+  active_model = refine_model or rec_model
+  active_mask = build_charset_mask(active_model.charset, mask_name) if mask_name else None
 
-def extract_alpha_token(text: str) -> str:
-  tokens = re.findall(r"[A-Za-z]+", text.lower())
-  if not tokens:
-    return ""
-  return max(tokens, key=len)
+  # When refining with medium model, run at least 2 variants (original + sharpen) or up to variant_count.
+  effective_variants = max(variant_count, 2 if refine_model is not None else variant_count)
+  effective_variants = max(1, min(4, effective_variants))
+  if refine_model is None and effective_variants <= 1:
+    return results
+
+  batch_crops: List[np.ndarray] = []
+  owners: List[int] = []
+  for idx in suspect_indices:
+    crop_variants = build_rec_crop_variants(crops[idx], effective_variants)
+    # If using the same model, skip variant 0 (already decoded).
+    start_v = 0 if refine_model is not None else 1
+    for variant in crop_variants[start_v:]:
+      batch_crops.append(variant)
+      owners.append(idx)
+
+  if not batch_crops:
+    return results
+
+  refined_outputs = active_model.recognize_batch(batch_crops, allowed_mask=active_mask)
+  best_scores = {
+    idx: score_rec_text(results[idx][0], results[idx][1], lexicon)
+    for idx in suspect_indices
+  }
+  for owner_idx, (cand_text, cand_conf) in zip(owners, refined_outputs):
+    cand_score = score_rec_text(cand_text, cand_conf, lexicon)
+    if cand_score > best_scores[owner_idx]:
+      best_scores[owner_idx] = cand_score
+      results[owner_idx] = (cand_text, cand_conf)
+
+  return results
 
 
 def normalize_for_digit_parsing(text: str) -> str:
@@ -616,98 +855,86 @@ def detect_verify_word_index(candidates: Sequence[str], max_index: int = 12) -> 
   return parse_word_index_from_text("\n".join(clean_candidates), safe_max_index)
 
 
-def append_text_conf(entries: List[Tuple[str, float]], text: Any, score: Any = None) -> None:
-  if not isinstance(text, str):
-    return
-  stripped = text.strip()
-  if not stripped:
-    return
-  conf = 0.0
-  if isinstance(score, (int, float, np.floating)):
-    conf = float(score)
-  entries.append((stripped, conf))
-
-
-def extract_ocr_text_conf_entries(ocr_result: Any) -> List[Tuple[str, float]]:
-  entries: List[Tuple[str, float]] = []
-
-  def walk(node: Any) -> None:
-    if node is None:
-      return
-
-    if isinstance(node, dict):
-      texts = node.get("rec_texts")
-      scores = node.get("rec_scores")
-      if isinstance(texts, list):
-        for idx, text in enumerate(texts):
-          score = None
-          if isinstance(scores, list) and idx < len(scores):
-            score = scores[idx]
-          append_text_conf(entries, text, score)
-      if "text" in node:
-        append_text_conf(entries, node.get("text"), node.get("score"))
-      for value in node.values():
-        walk(value)
-      return
-
-    if isinstance(node, (list, tuple)):
-      # (text, score)
-      if (
-        len(node) >= 2
-        and isinstance(node[0], str)
-        and isinstance(node[1], (int, float, np.floating))
-      ):
-        append_text_conf(entries, node[0], node[1])
-        return
-
-      # (box, (text, score))
-      if (
-        len(node) == 2
-        and isinstance(node[1], (list, tuple))
-        and len(node[1]) >= 1
-        and isinstance(node[1][0], str)
-      ):
-        text = node[1][0]
-        score = node[1][1] if len(node[1]) > 1 else None
-        append_text_conf(entries, text, score)
-        return
-
-      for item in node:
-        walk(item)
-
-  walk(ocr_result)
-
-  deduped: List[Tuple[str, float]] = []
-  seen: set[Tuple[str, int]] = set()
-  for text, score in entries:
-    key = (text, int(round(score * 1000)))
-    if key in seen:
+def format_box_entries(
+  boxes: Sequence[Tuple[int, int, int, int]],
+  recognized: Sequence[Tuple[str, float]],
+) -> List[Dict[str, Any]]:
+  entries: List[Dict[str, Any]] = []
+  for (x, y, w, h), (text, conf) in zip(boxes, recognized):
+    stripped = text.strip()
+    if not stripped:
       continue
-    seen.add(key)
-    deduped.append((text, score))
-  return deduped
+    entries.append({
+      "text": stripped,
+      "confidence": round(float(conf) * 100.0, 2),
+      "x": int(x),
+      "y": int(y),
+      "w": int(w),
+      "h": int(h),
+    })
+  return entries
 
 
-def recognize_verify_number(image_bgr: np.ndarray, max_index: int = 12) -> Tuple[str, float, int, int]:
-  verify_ocr = ensure_verify_number_ocr()
-  if hasattr(verify_ocr, "predict"):
-    try:
-      # PaddleOCR 3.x preferred path.
-      ocr_result = verify_ocr.predict(image_bgr)
-    except Exception:
-      # Fallback for older/compat versions.
-      ocr_result = verify_ocr.ocr(image_bgr, det=True, rec=True, cls=False)
-  else:
-    ocr_result = verify_ocr.ocr(image_bgr, det=True, rec=True, cls=False)
-  entries = extract_ocr_text_conf_entries(ocr_result)
+def recognize_verify_number(
+  image_bgr: np.ndarray,
+  max_index: int = 12,
+) -> Tuple[str, float, int, int, List[Dict[str, Any]]]:
+  det_model = ensure_det_model()
+  rec_model = ensure_rec_model()
 
-  texts = [text for text, _ in entries if text]
-  confs = [score for _, score in entries if score > 0]
+  det_boxes = det_model.detect(image_bgr, limit_side_len=min(DET_MAX_SIDE, 640))
+  if not det_boxes:
+    det_boxes = detect_text_boxes(image_bgr, mask_top_ratio=0.0, mask_bottom_ratio=1.0)
+
+  if not det_boxes:
+    h, w = image_bgr.shape[:2]
+    det_boxes = [(0, 0, w, h)]
+
+  crops = [crop_box_padded(image_bgr, box) for box in det_boxes]
+  logits_list = rec_model.recognize_batch_logits(crops)
+
+  # Primary full-charset decode keeps Chinese prompt ("单词 #N", "助记词不正确", "已完成").
+  primary_decoded = [decode_ctc(logits, rec_model.charset, None) for logits in logits_list]
+  texts = [text.strip() for text, _ in primary_decoded if text.strip()]
+  confs = [score for _, score in primary_decoded if score > 0]
   merged_text = "\n".join(texts).strip()
   detected_index = detect_verify_word_index(
     texts + ([merged_text] if merged_text else []),
     max_index=max_index,
   )
+
+  # Zero-cost second decode on the same logits restricted to alnum-index if index wasn't found.
+  if detected_index == -1:
+    alnum_mask = build_charset_mask(rec_model.charset, "alnum-index")
+    alnum_decoded = [decode_ctc(logits, rec_model.charset, alnum_mask) for logits in logits_list]
+    alnum_texts = [text.strip() for text, _ in alnum_decoded if text.strip()]
+    alnum_index = detect_verify_word_index(
+      alnum_texts + (["\n".join(alnum_texts)] if alnum_texts else []),
+      max_index=max_index,
+    )
+    if alnum_index != -1:
+      detected_index = alnum_index
+      if not merged_text:
+        texts = alnum_texts
+        merged_text = "\n".join(alnum_texts).strip()
+        confs = [score for _, score in alnum_decoded if score > 0]
+
+  # Selective fallback to medium rec model only when index is still undetected.
+  if detected_index == -1:
+    refine_model = ensure_refine_rec_model(rec_model)
+    if refine_model is not None:
+      refined = refine_model.recognize_batch(crops, allowed_mask=None)
+      refined_texts = [text.strip() for text, _ in refined if text.strip()]
+      refined_index = detect_verify_word_index(
+        refined_texts + (["\n".join(refined_texts)] if refined_texts else []),
+        max_index=max_index,
+      )
+      if refined_index != -1:
+        detected_index = refined_index
+        primary_decoded = refined
+        texts = refined_texts
+        merged_text = "\n".join(refined_texts).strip()
+        confs = [score for _, score in refined if score > 0]
 
   if detected_index != -1:
     canonical = f"word #{detected_index}"
@@ -716,16 +943,38 @@ def recognize_verify_number(image_bgr: np.ndarray, max_index: int = 12) -> Tuple
     output_text = merged_text
 
   confidence = float(statistics.mean(confs)) * 100.0 if confs else 0.0
-  return output_text, confidence, len(texts), detected_index
+  box_entries = format_box_entries(det_boxes, primary_decoded)
+  return output_text, confidence, len(texts), detected_index, box_entries
+
+
+def recognize_screen_scan(
+  image_bgr: np.ndarray,
+) -> Tuple[str, float, List[Dict[str, Any]]]:
+  """Fast full-frame detection + recognition returning all text boxes with coordinates."""
+  det_model = ensure_det_model()
+  rec_model = ensure_rec_model()
+
+  det_boxes = det_model.detect(image_bgr, limit_side_len=DET_MAX_SIDE)
+  if not det_boxes:
+    return "", 0.0, []
+
+  recognized = recognize_crops_adaptive(
+    image_bgr,
+    det_boxes,
+    rec_model,
+    mask_name=None,
+    lexicon=None,
+    variant_count=1,
+    allow_medium_refine=False,
+  )
+  box_entries = format_box_entries(det_boxes, recognized)
+  texts = [entry["text"] for entry in box_entries]
+  confs = [score for _, score in recognized if score > 0]
+  return "\n".join(texts), (float(statistics.mean(confs)) * 100.0 if confs else 0.0), box_entries
 
 
 def flatten_illumination(gray: np.ndarray) -> np.ndarray:
-  """Divides out the low-frequency illumination background (flat-field).
-
-  Screen-camera captures are rarely evenly lit — glare and corner falloff make
-  a single global threshold split the page wrong. Dividing by a heavily blurred
-  copy normalizes brightness so Otsu sees uniform text-vs-background contrast.
-  """
+  """Divides out the low-frequency illumination background (flat-field)."""
   h, w = gray.shape[:2]
   sigma = max(8.0, min(h, w) * 0.05)
   background = cv2.GaussianBlur(gray, (0, 0), sigma)
@@ -765,14 +1014,9 @@ def detect_text_boxes(
   h, w = image_bgr.shape[:2]
   gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
 
-  # Try illumination-flattened Otsu first (robust to glare / uneven lighting),
-  # keep plain global Otsu as a second opinion, and use whichever binarization
-  # recovers more text boxes — missing boxes is the failure mode that aborts
-  # grid recognition, while spurious ones are removed by the size filters.
   candidates: List[List[Tuple[int, int, int, int]]] = []
   for source in (flatten_illumination(gray), gray):
     work = source.copy()
-    # Remove top title and bottom button band for stable text-box extraction.
     if mask_top_ratio > 0:
       work[: int(h * mask_top_ratio), :] = 0
     if mask_bottom_ratio < 1:
@@ -814,19 +1058,10 @@ def merge_boxes(items: Sequence[Tuple[int, int, int, int]]) -> Optional[Tuple[in
   return (x1, y1, x2 - x1, y2 - y1)
 
 
-# Supported mnemonic grid layouts: word_count → row_count
-MNEMONIC_GRID_WORD_COUNTS = {12: 6, 18: 9, 20: 10, 24: 12}
-
-
 def grid_column_anchors(
   rows_items: Sequence[Sequence[Tuple[int, int, int, int]]],
   median_h: float,
 ) -> List[float]:
-  """Median x-start of the index and word columns across grid rows.
-
-  The device UI is a fixed grid, so the "N." box and the word box start at
-  nearly the same x in every row; glare boxes do not line up with either.
-  """
   firsts: List[float] = []
   seconds: List[float] = []
   for items in rows_items:
@@ -851,13 +1086,6 @@ def filter_grid_cell_items(
   median_h: float,
   col_x_anchors: Sequence[float],
 ) -> List[Tuple[int, int, int, int]]:
-  """Drop glare/reflection det boxes from one grid cell before merging.
-
-  Screen-edge glare produces boxes that merge into the cell and corrupt the
-  recognized word (e.g. "board" -> "maboardowb"). Real boxes either start at a
-  column anchor (index or word column) or directly continue the previous box
-  (a word det split into fragments); everything else is noise.
-  """
   text_like = [item for item in items if item[3] <= median_h * 1.8]
   if not text_like:
     return list(items)
@@ -880,19 +1108,12 @@ def filter_grid_cell_items(
 def recognize_mnemonic_grid(
   image_bgr: np.ndarray,
   rows: Sequence[Dict[str, Any]],
-  predictor: Any,
-  input_handle: Any,
-  output_handle: Any,
-  charset: Sequence[str],
+  rec_model: DirectOnnxTextRecognizer,
   num_rows: int = 6,
   variant_count: int = REC_VARIANT_COUNT,
   lexicon: Optional[Lexicon] = None,
-  charset_mask: Optional[np.ndarray] = None,
-) -> Optional[Tuple[str, float]]:
-  """Recognize a 2-column mnemonic grid with `num_rows` rows (num_rows*2 words total).
-
-  Supports 6 rows (12 words), 9 rows (18 words), 10 rows (20 words), 12 rows (24 words).
-  """
+) -> Optional[Tuple[str, float, List[Dict[str, Any]]]]:
+  """Recognize a 2-column mnemonic grid with `num_rows` rows in a single batch."""
   dense_rows = [row for row in rows if len(row["items"]) >= 2]
   if len(dense_rows) < num_rows - 1:
     return None
@@ -903,8 +1124,6 @@ def recognize_mnemonic_grid(
 
   image_w = image_bgr.shape[1]
   x_mid = image_w / 2.0
-  lines: List[str] = []
-  confs: List[float] = []
   all_heights = [item[3] for row in dense_rows for item in row["items"]]
   median_h = float(statistics.median(all_heights)) if all_heights else 0.0
 
@@ -918,6 +1137,8 @@ def recognize_mnemonic_grid(
   left_anchors = grid_column_anchors([left for left, _ in split_rows], median_h)
   right_anchors = grid_column_anchors([right for _, right in split_rows], median_h)
 
+  cell_boxes: List[Tuple[int, int, int, int]] = []
+  cell_indices: List[int] = []
   for row_idx, (left_items, right_items) in enumerate(split_rows):
     if median_h > 0:
       left_items = filter_grid_cell_items(left_items, median_h, left_anchors)
@@ -926,40 +1147,54 @@ def recognize_mnemonic_grid(
     right_box = merge_boxes(right_items)
     if left_box is None or right_box is None:
       return None
+    cell_boxes.append(left_box)
+    cell_indices.append(row_idx + 1)
+    cell_boxes.append(right_box)
+    cell_indices.append(row_idx + num_rows + 1)
 
-    left_text, left_conf = recognize_crop(
-      image_bgr, left_box, predictor, input_handle, output_handle, charset,
-      variant_count, lexicon, charset_mask
-    )
-    right_text, right_conf = recognize_crop(
-      image_bgr, right_box, predictor, input_handle, output_handle, charset,
-      variant_count, lexicon, charset_mask
-    )
+  # Cells contain both the index ("1.") and the word ("able"), so decode with
+  # alnum-index first (preventing "0." -> "O") and cross-check letters if needed.
+  recognized = recognize_crops_adaptive(
+    image_bgr,
+    cell_boxes,
+    rec_model,
+    mask_name="alnum-index",
+    lexicon=lexicon,
+    variant_count=variant_count,
+    allow_medium_refine=True,
+    allow_letters_crosscheck=True,
+  )
 
-    left_token = extract_alpha_token(left_text)
-    right_token = extract_alpha_token(right_text)
-    if not left_token or not right_token:
+  lines: List[str] = []
+  confs: List[float] = []
+  box_entries: List[Dict[str, Any]] = []
+  for word_index, box, (raw_text, conf) in zip(cell_indices, cell_boxes, recognized):
+    token = extract_alpha_token(raw_text)
+    if not token:
       return None
-
-    left_index = row_idx + 1
-    right_index = row_idx + num_rows + 1  # generalised: right column starts at num_rows+1
-    lines.append(f"{left_index}. {left_token}")
-    lines.append(f"{right_index}. {right_token}")
-    confs.extend([left_conf, right_conf])
+    lines.append(f"{word_index}. {token}")
+    confs.append(conf)
+    box_entries.append({
+      "text": f"{word_index}. {token}",
+      "confidence": round(float(conf) * 100.0, 2),
+      "x": int(box[0]),
+      "y": int(box[1]),
+      "w": int(box[2]),
+      "h": int(box[3]),
+    })
 
   expected_word_count = num_rows * 2
   if len(lines) != expected_word_count:
     return None
 
   avg_conf = float(statistics.mean(confs)) * 100.0 if confs else 0.0
-  return "\n".join(lines), avg_conf
+  return "\n".join(lines), avg_conf, box_entries
 
 
 def generic_row_anchors(
   rows: Sequence[Dict[str, Any]],
   median_h: float,
 ) -> List[float]:
-  """Cluster box x-starts that repeat across rows (fixed-layout list columns)."""
   clusters: List[Dict[str, Any]] = []
   tol = median_h * 1.5
   for row_idx, row in enumerate(rows):
@@ -982,23 +1217,14 @@ def generic_row_anchors(
 def recognize_generic_lines(
   image_bgr: np.ndarray,
   rows: Sequence[Dict[str, Any]],
-  predictor: Any,
-  input_handle: Any,
-  output_handle: Any,
-  charset: Sequence[str],
+  rec_model: DirectOnnxTextRecognizer,
   variant_count: int = REC_VARIANT_COUNT,
   lexicon: Optional[Lexicon] = None,
-  charset_mask: Optional[np.ndarray] = None,
+  mask_name: Optional[str] = None,
   grid_anchor_filter: bool = False,
-) -> Tuple[str, float]:
+) -> Tuple[str, float, List[Dict[str, Any]]]:
   split_columns = False
   if grid_anchor_filter and len(rows) >= 4:
-    # Scrolled list windows clip the first/last visible row at the DEVICE
-    # viewport edge (not our crop edge — wider candidate crops shift it inward),
-    # leaving half-height glyphs that OCR as garbage which can steal a word
-    # index renderer-side (e.g. "1. ens" overwriting the real word 1). A real
-    # row has at least one full-height box; drop rows that are all-short or
-    # touch the image edge.
     image_h = image_bgr.shape[0]
     heights = [item[3] for row in rows for item in row["items"]]
     median_h = float(statistics.median(heights)) if heights else 0.0
@@ -1006,14 +1232,8 @@ def recognize_generic_lines(
       row for row in rows
       if min(item[1] for item in row["items"]) > 2
       and max(item[1] + item[3] for item in row["items"]) < image_h - 2
-      # Real rows always contain a full-height digit box (the "N." index), so
-      # their tallest box sits at ~1.0x the median; a viewport-clipped row is
-      # uniformly shortened.
       and (median_h <= 0 or max(item[3] for item in row["items"]) >= median_h * 0.78)
     ]
-    # Scrolled mnemonic windows (20/24-word pages) can't use the fixed grid,
-    # but their columns still align across rows — use that to drop glare boxes
-    # before merging each row (same failure mode as the grid path).
     heights = [item[3] for row in rows for item in row["items"]]
     median_h = float(statistics.median(heights)) if heights else 0.0
     anchors = generic_row_anchors(rows, median_h) if median_h > 0 else []
@@ -1022,14 +1242,10 @@ def recognize_generic_lines(
         {**row, "items": filter_grid_cell_items(row["items"], median_h, anchors)}
         for row in rows
       ]
-    # Recognize the two grid columns separately: a whole-row crop makes the
-    # rec model glue the left word to the right index ("gym13. stove"), which
-    # the renderer-side index parser can't split reliably.
     split_columns = True
 
   x_mid = image_bgr.shape[1] / 2.0
-  lines: List[str] = []
-  confs: List[float] = []
+  merged_boxes: List[Tuple[int, int, int, int]] = []
   for row in rows:
     if split_columns:
       cell_groups = [
@@ -1040,26 +1256,35 @@ def recognize_generic_lines(
       cell_groups = [list(row["items"])]
     for cell_items in cell_groups:
       box = merge_boxes(cell_items)
-      if box is None:
-        continue
-      text, conf = recognize_crop(
-        image_bgr, box, predictor, input_handle, output_handle, charset,
-        variant_count, lexicon, charset_mask
-      )
-      if text.strip():
-        lines.append(text.strip())
-        confs.append(conf)
+      if box is not None:
+        merged_boxes.append(box)
 
-  if not lines:
-    # Last fallback: recognize the whole image as one line.
+  if not merged_boxes:
     h, w = image_bgr.shape[:2]
-    text, conf = recognize_crop(
-      image_bgr, (0, 0, w, h), predictor, input_handle, output_handle, charset,
-      variant_count, lexicon, charset_mask
-    )
-    return text.strip(), conf * 100.0
+    merged_boxes = [(0, 0, w, h)]
 
-  return "\n".join(lines), (float(statistics.mean(confs)) * 100.0 if confs else 0.0)
+  recognized = recognize_crops_adaptive(
+    image_bgr,
+    merged_boxes,
+    rec_model,
+    mask_name=mask_name,
+    lexicon=lexicon,
+    variant_count=variant_count,
+    allow_medium_refine=True,
+  )
+
+  lines: List[str] = []
+  confs: List[float] = []
+  for text, conf in recognized:
+    stripped = text.strip()
+    if stripped:
+      lines.append(stripped)
+      confs.append(conf)
+
+  box_entries = format_box_entries(merged_boxes, recognized)
+  if not lines:
+    return "", 0.0, box_entries
+  return "\n".join(lines), (float(statistics.mean(confs)) * 100.0 if confs else 0.0), box_entries
 
 
 def parse_payload(payload_raw: str) -> Dict[str, Any]:
@@ -1092,9 +1317,27 @@ def infer_once(payload: Dict[str, Any]) -> Dict[str, Any]:
   wordlist_hint = str(payload.get("wordlistHint") or "").strip().lower()
   wordlist_name = wordlist_hint if wordlist_hint in LEXICON_FILES else "bip39"
 
+  if layout_hint in {"screen-scan", "screen_scan"}:
+    text, confidence, box_entries = recognize_screen_scan(image_bgr)
+    rec_model = ensure_rec_model()
+    return {
+      "text": text,
+      "confidence": confidence,
+      "elapsedMs": int((time.time() - start) * 1000),
+      "inputWidth": image.width,
+      "inputHeight": image.height,
+      "device": "cpu",
+      "mode": "screen-scan",
+      "model": rec_model.model_name,
+      "boxCount": len(box_entries),
+      "rowCount": len(box_entries),
+      "boxes": box_entries,
+    }
+
   if layout_hint in {"verify-number", "verify_number"}:
+    rec_model = ensure_rec_model()
     try:
-      text, confidence, line_count, detected_index = recognize_verify_number(
+      text, confidence, line_count, detected_index, box_entries = recognize_verify_number(
         image_bgr,
         max_index=verify_max_index,
       )
@@ -1106,17 +1349,18 @@ def infer_once(payload: Dict[str, Any]) -> Dict[str, Any]:
         "inputHeight": image.height,
         "device": "cpu",
         "mode": "verify-number-det-rec",
+        "model": rec_model.model_name,
         "boxCount": line_count,
         "rowCount": line_count,
         "detectedIndex": detected_index,
+        "boxes": box_entries,
       }
     except Exception as verify_err:  # noqa: BLE001
-      predictor, input_handle, output_handle, charset = ensure_rec_model(resolve_en_model_dir())
       boxes = detect_text_boxes(image_bgr, mask_top_ratio=0.0, mask_bottom_ratio=1.0)
       rows = cluster_rows(boxes, image_bgr.shape[0])
-      text, confidence = recognize_generic_lines(
-        image_bgr, rows, predictor, input_handle, output_handle, charset, rec_variant_count,
-        charset_mask=build_charset_mask(charset, "alnum-index"),
+      text, confidence, box_entries = recognize_generic_lines(
+        image_bgr, rows, rec_model, rec_variant_count,
+        mask_name="alnum-index",
       )
       detected_index = parse_word_index_from_text(text, verify_max_index)
       if detected_index != -1 and f"#{detected_index}" not in text:
@@ -1129,76 +1373,121 @@ def infer_once(payload: Dict[str, Any]) -> Dict[str, Any]:
         "inputHeight": image.height,
         "device": "cpu",
         "mode": "verify-number-fallback",
+        "model": rec_model.model_name,
         "boxCount": len(boxes),
         "rowCount": len(rows),
         "detectedIndex": detected_index,
         "fallbackReason": str(verify_err),
+        "boxes": box_entries,
       }
 
-  predictor, input_handle, output_handle, charset = ensure_rec_model(resolve_en_model_dir())
+  rec_model = ensure_rec_model()
   mnemonic_layout = layout_hint in {"mnemonic", "mnemonic-grid", "mnemonic_words"}
   verify_options_layout = layout_hint in {"verify-options", "verify_options"}
+  lexicon = load_lexicon(wordlist_name) if (mnemonic_layout or verify_options_layout) else None
+
+  # Verification options: use neural DBNet detector first to avoid glare/card-border
+  # box merging, falling back to Otsu only when det returns nothing.
+  if verify_options_layout:
+    det_boxes: List[Tuple[int, int, int, int]] = []
+    used_det = False
+    try:
+      det_model = ensure_det_model()
+      det_boxes = det_model.detect(image_bgr, limit_side_len=min(DET_MAX_SIDE, 640))
+      used_det = bool(det_boxes)
+    except Exception:
+      det_boxes = []
+    if not det_boxes:
+      det_boxes = detect_text_boxes(image_bgr, mask_top_ratio=0.0, mask_bottom_ratio=1.0)
+
+    rows = cluster_rows(det_boxes, image_bgr.shape[0])
+    # Options are pure wordlist words, so letters mask eliminates digit confusion.
+    text, confidence, box_entries = recognize_generic_lines(
+      image_bgr,
+      rows,
+      rec_model,
+      variant_count=rec_variant_count,
+      lexicon=lexicon,
+      mask_name="letters",
+      grid_anchor_filter=False,
+    )
+    return {
+      "text": text,
+      "confidence": confidence,
+      "elapsedMs": int((time.time() - start) * 1000),
+      "inputWidth": image.width,
+      "inputHeight": image.height,
+      "device": "cpu",
+      "mode": "verify-options-det-rec" if used_det else "verify-options-otsu",
+      "model": rec_model.model_name,
+      "boxCount": len(det_boxes),
+      "rowCount": len(rows),
+      "recVariantCount": rec_variant_count,
+      "boxes": box_entries,
+    }
+
   if mnemonic_layout:
-    # The device renders cyan/blue text; glare from warm ambient light lives
-    # mostly in the red/green channels. Keeping only the blue channel keeps
-    # glyphs bright while suppressing glare clouds that wash them out (plain
-    # grayscale mixes the glare back in). Verified to recover words under
-    # reflections; do NOT apply to verify layouts — it can break their
-    # detection on some crops.
+    # Keep blue channel to suppress warm ambient glare while preserving cyan OLED glyphs.
     blue_channel = image_bgr[:, :, 0]
     image_bgr = cv2.merge([blue_channel, blue_channel, blue_channel])
-  # Mnemonic and verify-option words always come from a closed wordlist; use it
-  # to pick the best preprocessing variant per crop.
-  lexicon = load_lexicon(wordlist_name) if (mnemonic_layout or verify_options_layout) else None
-  # Grid cells are always wordlist words (indices come from row order), so the
-  # grid decode is letters-only; generic lines keep digits for "1."/"#N" indices
-  # unless the layout says the region contains only words.
-  letters_mask = build_charset_mask(charset, "letters")
-  generic_mask = (
-    letters_mask
-    if (mnemonic_layout or verify_options_layout)
-    else build_charset_mask(charset, "alnum-index")
-  )
-  # Mnemonic and verify-option crops are already tight; keep full vertical content.
-  use_full_vertical_mask = mnemonic_layout or verify_options_layout or expected_word_count >= 18
-  boxes = detect_text_boxes(
-    image_bgr,
-    mask_top_ratio=0.0 if use_full_vertical_mask else 0.14,
-    mask_bottom_ratio=1.0 if use_full_vertical_mask else 0.90,
-  )
+
+  # Note: scrolled mnemonic generic-lines MUST retain digits ("13. stove") via alnum-index!
+  generic_mask_name = "alnum-index" if mnemonic_layout else None
+  use_full_vertical_mask = mnemonic_layout or expected_word_count >= 18
+
+  if not mnemonic_layout:
+    # Generic layout (e.g. importField input word or UI prompts): prefer neural det.
+    boxes: List[Tuple[int, int, int, int]] = []
+    try:
+      det_model = ensure_det_model()
+      boxes = det_model.detect(image_bgr, limit_side_len=min(DET_MAX_SIDE, 640))
+    except Exception:
+      boxes = []
+    if not boxes:
+      boxes = detect_text_boxes(
+        image_bgr,
+        mask_top_ratio=0.0 if use_full_vertical_mask else 0.14,
+        mask_bottom_ratio=1.0 if use_full_vertical_mask else 0.90,
+      )
+  else:
+    boxes = detect_text_boxes(
+      image_bgr,
+      mask_top_ratio=0.0 if use_full_vertical_mask else 0.14,
+      mask_bottom_ratio=1.0 if use_full_vertical_mask else 0.90,
+    )
+
   rows = cluster_rows(boxes, image_bgr.shape[0])
   text = ""
   confidence = 0.0
+  box_entries: List[Dict[str, Any]] = []
   mode = "generic-lines"
 
   mnemonic_result = None
   should_try_mnemonic_grid = expected_word_count in MNEMONIC_GRID_WORD_COUNTS or expected_word_count == 0
   if should_try_mnemonic_grid and (mnemonic_layout or len(rows) >= 5):
     if expected_word_count in MNEMONIC_GRID_WORD_COUNTS:
-      # Known word count: try the exact grid layout.
       num_rows = MNEMONIC_GRID_WORD_COUNTS[expected_word_count]
       mnemonic_result = recognize_mnemonic_grid(
-        image_bgr, rows, predictor, input_handle, output_handle, charset,
+        image_bgr,
+        rows,
+        rec_model,
         num_rows=num_rows,
         variant_count=rec_variant_count,
         lexicon=lexicon,
-        charset_mask=letters_mask,
       )
     else:
-      # Unknown word count: try all supported layouts in ascending order.
       for num_rows in sorted(MNEMONIC_GRID_WORD_COUNTS.values()):
         mnemonic_result = recognize_mnemonic_grid(
-          image_bgr, rows, predictor, input_handle, output_handle, charset,
+          image_bgr,
+          rows,
+          rec_model,
           num_rows=num_rows,
           variant_count=rec_variant_count,
           lexicon=lexicon,
-          charset_mask=letters_mask,
         )
         if mnemonic_result is not None:
           break
 
-    # Some tightly-cropped mnemonic frames place the first row very close to the top.
-    # Retry with relaxed masking to avoid dropping it.
     if mnemonic_result is None and mnemonic_layout:
       retry_boxes = detect_text_boxes(
         image_bgr,
@@ -1212,11 +1501,12 @@ def infer_once(payload: Dict[str, Any]) -> Dict[str, Any]:
         else 6
       )
       retry_result = recognize_mnemonic_grid(
-        image_bgr, retry_rows, predictor, input_handle, output_handle, charset,
+        image_bgr,
+        retry_rows,
+        rec_model,
         num_rows=retry_num_rows,
         variant_count=rec_variant_count,
         lexicon=lexicon,
-        charset_mask=letters_mask,
       )
       if retry_result is not None:
         boxes = retry_boxes
@@ -1227,12 +1517,16 @@ def infer_once(payload: Dict[str, Any]) -> Dict[str, Any]:
         rows = retry_rows
 
   if mnemonic_result is not None:
-    text, confidence = mnemonic_result
+    text, confidence, box_entries = mnemonic_result
     mode = "mnemonic-grid"
   else:
-    text, confidence = recognize_generic_lines(
-      image_bgr, rows, predictor, input_handle, output_handle, charset,
-      rec_variant_count, lexicon, generic_mask,
+    text, confidence, box_entries = recognize_generic_lines(
+      image_bgr,
+      rows,
+      rec_model,
+      variant_count=rec_variant_count,
+      lexicon=lexicon,
+      mask_name=generic_mask_name,
       grid_anchor_filter=mnemonic_layout,
     )
 
@@ -1244,13 +1538,15 @@ def infer_once(payload: Dict[str, Any]) -> Dict[str, Any]:
     "inputHeight": image.height,
     "device": "cpu",
     "mode": mode,
+    "model": rec_model.model_name,
     "boxCount": len(boxes),
     "rowCount": len(rows),
     "recVariantCount": rec_variant_count,
+    "boxes": box_entries,
   }
 
 
-def run_once():
+def run_once() -> None:
   payload_raw = sys.stdin.read()
   payload = parse_payload(payload_raw)
   out = infer_once(payload)
@@ -1258,9 +1554,31 @@ def run_once():
   sys.stdout.flush()
 
 
-def run_server():
-  ensure_rec_model(resolve_en_model_dir())
-  print(json.dumps({"type": "ready", "scriptVersion": SCRIPT_VERSION}, ensure_ascii=False))
+def run_server() -> None:
+  rec_model = ensure_rec_model()
+  rec_model.warmup()
+  det_ready = False
+  det_model_name = None
+  try:
+    det_model = ensure_det_model()
+    det_model.warmup()
+    det_ready = True
+    det_model_name = det_model.model_name
+  except Exception as err:  # noqa: BLE001
+    print(f"[paddleocr_en_infer] det warmup skipped: {err}", file=sys.stderr)
+
+  print(
+    json.dumps(
+      {
+        "type": "ready",
+        "scriptVersion": SCRIPT_VERSION,
+        "recModel": rec_model.model_name,
+        "detModel": det_model_name,
+        "detReady": det_ready,
+      },
+      ensure_ascii=False,
+    )
+  )
   sys.stdout.flush()
 
   for line in sys.stdin:
@@ -1272,8 +1590,9 @@ def run_server():
     try:
       payload = json.loads(raw)
       req_id = payload.get("id")
-      parsed = parse_payload(json.dumps(payload))
-      out = infer_once(parsed)
+      if "imageDataUrl" not in payload:
+        raise ValueError("Payload missing 'imageDataUrl'")
+      out = infer_once(payload)
       print(
         json.dumps(
           {

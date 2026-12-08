@@ -33,8 +33,12 @@ function App() {
             </button>
           </div>
           <div className="tab-content">
-            {activeTab === 'control' && <ControlPanel />}
-            {activeTab === 'mcp-logs' && <McpLogsPanel />}
+            <div className={`tab-pane ${activeTab === 'control' ? '' : 'tab-pane--hidden'}`}>
+              <ControlPanel />
+            </div>
+            <div className={`tab-pane ${activeTab === 'mcp-logs' ? '' : 'tab-pane--hidden'}`}>
+              <McpLogsPanel />
+            </div>
           </div>
         </div>
       </div>
