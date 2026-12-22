@@ -26,7 +26,7 @@
     "cli-qa:run": "node onekey-cli-qa/dist/index.js run"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.25.3",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@scure/bip39": "^2.0.1",
     "express": "^5.2.1",
     "react": "^18.2.0",
