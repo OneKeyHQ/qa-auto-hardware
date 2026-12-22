@@ -298,6 +298,18 @@ program
   .option('--init-duration-count <n>', 'Round count for InitDurationTest in functional-stress (default: 5)', '5')
   .option('--init-duration-interval <ms>', 'Interval ms between rounds in InitDurationTest (default: 300)', '300')
   .option('--allow-wipe-functional', 'Allow destructive deviceWipe in functional-stress LockDeviceTest', false)
+  .option('--fido-count <n>', 'Number of FIDO2 resident credentials to register in security-key suite (default: 50)', '50')
+  .option('--fido-start-index <n>', 'Starting sequence index for security-key batch usernames (default: 1)', '1')
+  .option('--fido-rp-id <rpId>', 'Relying Party ID for security-key suite (default: webauthn.io)', 'webauthn.io')
+  .option('--fido-prefix <prefix>', 'Username prefix for security-key suite (default: qa_fido_)', 'qa_fido_')
+  .option('--fido-verify-auth', 'Run sampled CTAP2 getAssertion auth verification after batch add', false)
+  .option('--fido-include-negative', 'Include cancel/reject negative registration case before batch add', false)
+  .option('--fido-test-limit', 'Attempt one overflow registration after batch add to verify 60-key storage limit rejection', false)
+  .option('--fido-test-delete', 'Test detail view, delete-cancel, delete-confirm, deleted-key auth failure, and re-adding to 60 cap', false)
+  .option('--fido-test-gate', 'Test precondition gates (Home screen outside Security Key app & locked device rejection, plus recovery)', false)
+  .option('--fido-test-pagination', 'Test multi-page list pagination across all stored credentials + mid-page detail return', false)
+  .option('--fido-test-special-users', 'Test Chinese, Emoji, 128-char long, and special-symbol usernames (register + UI photos + auth)', false)
+  .option('--fido-python-bin <path>', 'Custom Python executable path with python-fido2 installed')
   .option('--readonly', 'Skip interactive signing cases (non-interactive queries & rejections only)', false)
   .option('--show-on-device', 'Display addresses on device screen during address suites', false)
   .option('--include-lock', 'Include lock device check in functional suite', false)
@@ -360,6 +372,18 @@ program
       initDurationCount: Math.max(1, parseInt(String(opts.initDurationCount), 10) || 5),
       initDurationIntervalMs: Math.max(0, parseInt(String(opts.initDurationInterval), 10) || 300),
       allowWipeInFunctional: Boolean(opts.allowWipeFunctional),
+      fidoCount: Math.max(0, parseInt(String(opts.fidoCount), 10) || 0),
+      fidoStartIndex: Math.max(1, parseInt(String(opts.fidoStartIndex), 10) || 1),
+      fidoRpId: opts.fidoRpId ? String(opts.fidoRpId).trim() : 'webauthn.io',
+      fidoPrefix: opts.fidoPrefix ? String(opts.fidoPrefix) : 'qa_fido_',
+      fidoVerifyAuth: Boolean(opts.fidoVerifyAuth),
+      fidoIncludeNegative: Boolean(opts.fidoIncludeNegative),
+      fidoTestLimit: Boolean(opts.fidoTestLimit),
+      fidoTestDelete: Boolean(opts.fidoTestDelete),
+      fidoTestGate: Boolean(opts.fidoTestGate),
+      fidoTestPagination: Boolean(opts.fidoTestPagination),
+      fidoTestSpecialUsers: Boolean(opts.fidoTestSpecialUsers),
+      fidoPythonBin: opts.fidoPythonBin ? String(opts.fidoPythonBin).trim() : undefined,
       readonlyOnly: Boolean(opts.readonly),
       showOnDevice: Boolean(opts.showOnDevice),
       includeLockTest: Boolean(opts.includeLock),

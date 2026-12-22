@@ -55,6 +55,67 @@ const DEFAULT_SEQUENCE_CATEGORIES = getAllCategories(DEFAULT_DEVICE_TEST_SET_ID)
 const SECURITY_CHECK_PRESETS = getAutomationPresetEntries('securityCheck');
 const CHAIN_METHOD_BATCH_PRESETS = getAutomationPresetEntries('chainMethodBatch');
 
+interface SecurityKeyPanelCase {
+  id: string;
+  runCaseId: string;
+  label: string;
+  title: string;
+  fidoCount?: number;
+}
+
+const SECURITY_KEY_PANEL_CASES: SecurityKeyPanelCase[] = [
+  {
+    id: 'open-app',
+    runCaseId: 'open-app',
+    label: '打开安全密钥应用',
+    title: '解锁设备并点击主屏「安全密钥」入口保持开启',
+  },
+  {
+    id: 'precondition-gate',
+    runCaseId: 'precondition-gate',
+    label: '前置门禁检查',
+    title: '主屏未进入安全密钥应用时验证拦截，打开应用后恢复 CTAP2 getInfo',
+  },
+  {
+    id: 'ctap-single',
+    runCaseId: 'ctap-single',
+    label: '单次注册/取消/认证',
+    title: 'CTAP2 makeCredential 取消负向 + 正向注册 + getAssertion 登录认证闭环',
+  },
+  {
+    id: 'chrome-webauthn',
+    runCaseId: 'chrome-webauthn',
+    label: '外部 Chrome E2E (webauthn.io)',
+    title: '拉起外部真实 Google Chrome 访问 https://webauthn.io/ 完成注册与登录',
+  },
+  {
+    id: 'username-boundaries',
+    runCaseId: 'username-boundaries',
+    label: '边界用户名(中文/Emoji/128位)',
+    title: '中文 / Emoji / 128 字符超长 / 特殊符号用户名注册与实拍留证',
+  },
+  {
+    id: 'list-pagination',
+    runCaseId: 'list-pagination',
+    label: '列表翻页与详情检查',
+    title: '进入管理密钥列表、执行翻页并查看详情留证',
+  },
+  {
+    id: 'batch-stress-5',
+    runCaseId: 'batch-stress',
+    label: '批量注册压测 (5 枚)',
+    title: '调用 onekey-cli-qa security-key 执行 5 枚批量注册与抽样认证',
+    fidoCount: 5,
+  },
+  {
+    id: 'batch-stress-60',
+    runCaseId: 'batch-stress',
+    label: '60 枚上限边界压测',
+    title: '调用 onekey-cli-qa security-key 执行 60 枚容量上限与第 61 枚拦截',
+    fidoCount: 60,
+  },
+];
+
 interface ControlPanelState {
   isConnected: boolean;
   resourceHandle: number;
@@ -205,6 +266,8 @@ function ControlPanel() {
 
   /** Feedback flag for the captured-words copy button. */
   const [copiedWords, setCopiedWords] = useState(false);
+  const [securityKeyRunningId, setSecurityKeyRunningId] = useState<string>('');
+  const [securityKeyPin, setSecurityKeyPin] = useState<string>('0000');
   /** Which SLIP39 share's copy button was just pressed (for feedback). */
   const [copiedShareIndex, setCopiedShareIndex] = useState<number | null>(null);
 
@@ -1667,6 +1730,60 @@ function ControlPanel() {
     }
   }, [addLog, sendCommand, state.isAutoRunning, state.isConnected, state.isLoading, state.isReady, state.resourceHandle]);
 
+  const handleSecurityKeyCaseRun = useCallback(
+    async (item: SecurityKeyPanelCase) => {
+      if (!window.electronAPI?.runSecurityKeyCase) {
+        addLog('错误', '当前环境不支持安全密钥 IPC 执行');
+        return;
+      }
+      if (securityKeyRunningId) {
+        if (securityKeyRunningId === item.id) {
+          const stopped = await window.electronAPI.stopSecurityKeyCase();
+          addLog('安全密钥', stopped.message);
+          setSecurityKeyRunningId('');
+        }
+        return;
+      }
+      if (!state.isConnected || !state.isReady || state.isLoading || state.isAutoRunning) {
+        addLog('错误', '请先连接机械臂并等待当前动作结束后再执行安全密钥测试');
+        return;
+      }
+      setSecurityKeyRunningId(item.id);
+      setState(prev => ({ ...prev, error: null }));
+      addLog('安全密钥', `开始执行：${item.label}`);
+      try {
+        const res = await window.electronAPI.runSecurityKeyCase({
+          caseId: item.runCaseId,
+          device: state.selectedDeviceTestSet,
+          pin: securityKeyPin || '0000',
+          fidoCount: item.fidoCount,
+        });
+        if (res.ok) {
+          addLog('安全密钥', `通过：${item.label} — ${res.summary}`);
+        } else {
+          addLog('错误', `失败：${item.label} — ${res.summary}`);
+          setState(prev => ({ ...prev, error: `安全密钥测试失败: ${res.summary}` }));
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        addLog('错误', `安全密钥异常: ${msg}`);
+        setState(prev => ({ ...prev, error: msg }));
+      } finally {
+        setSecurityKeyRunningId('');
+      }
+    },
+    [
+      addLog,
+      securityKeyPin,
+      securityKeyRunningId,
+      state.isAutoRunning,
+      state.isConnected,
+      state.isLoading,
+      state.isReady,
+      state.selectedDeviceTestSet,
+    ]
+  );
+
   /**
    * Cancels the ongoing auto operation.
    */
@@ -1674,7 +1791,8 @@ function ControlPanel() {
     autoOperationCancelledRef.current = true;
   };
 
-  const isControlDisabled = !state.isConnected || !state.isReady || state.isLoading || state.isAutoRunning;
+  const isControlDisabled =
+    !state.isConnected || !state.isReady || state.isLoading || state.isAutoRunning || Boolean(securityKeyRunningId);
 
   const sequenceCategories = getAllCategories(state.selectedDeviceTestSet);
   const activeSequenceCategory = sequenceCategories.includes(state.selectedCategory)
@@ -1975,6 +2093,62 @@ function ControlPanel() {
             </div>
           )}
           <div className="automation-preset-section">
+            <div className="automation-preset-block">
+              <div className="automation-preset-header">
+                <h4>安全密钥</h4>
+                <span>FIDO2 / WebAuthn</span>
+                <label
+                  style={{
+                    marginLeft: 'auto',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    fontSize: '12px',
+                    color: '#666',
+                  }}
+                >
+                  PIN
+                  <input
+                    type="text"
+                    value={securityKeyPin}
+                    onChange={(e) => setSecurityKeyPin(e.target.value.replace(/[^0-9]/g, '').slice(0, 9))}
+                    disabled={Boolean(securityKeyRunningId)}
+                    style={{
+                      width: '54px',
+                      padding: '2px 6px',
+                      fontSize: '12px',
+                      border: '1px solid #d9d9d9',
+                      borderRadius: '6px',
+                      textAlign: 'center',
+                    }}
+                  />
+                </label>
+              </div>
+              <div className="sequence-list">
+                {SECURITY_KEY_PANEL_CASES.map(item => {
+                  const isRunning = securityKeyRunningId === item.id;
+                  const disabled =
+                    !state.isConnected ||
+                    !state.isReady ||
+                    state.isLoading ||
+                    state.isAutoRunning ||
+                    (Boolean(securityKeyRunningId) && !isRunning);
+                  return (
+                    <button
+                      key={item.id}
+                      className={`sequence-btn ${isRunning ? 'running' : ''}`}
+                      onClick={() => handleSecurityKeyCaseRun(item)}
+                      disabled={disabled}
+                      title={isRunning ? '点击停止当前安全密钥测试' : item.title}
+                    >
+                      <span className="seq-btn-name">
+                        {isRunning ? `停止 · ${item.label}` : item.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
             <div className="automation-preset-block">
               <div className="automation-preset-header">
                 <h4>Security Check</h4>

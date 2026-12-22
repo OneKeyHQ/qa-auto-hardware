@@ -1,5 +1,8 @@
 import { app, BrowserWindow, ipcMain, net } from 'electron';
+import { spawn, type ChildProcess } from 'child_process';
 import { randomUUID } from 'crypto';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { QAAutoHardwareMcpServer } from './mcp';
 import { runPaddleOcrEn, stopPaddleOcrEnDaemon, type PaddleOcrLayoutHint } from './paddleOcrEn';
@@ -864,3 +867,146 @@ ipcMain.on('mcp-screen-scan-response', (_event, payload: ScreenScanResult | null
 ipcMain.on('mcp-wait-stable-response', (_event, payload: FrameStabilityResult | null, requestId?: string) => {
   resolvePendingIpc(pendingWaitStableRequests, payload, requestId);
 });
+
+let activeSecurityKeyChild: ChildProcess | null = null;
+
+const ALLOWED_SECURITY_KEY_CASES = new Set([
+  'open-app',
+  'precondition-gate',
+  'ctap-single',
+  'chrome-webauthn',
+  'username-boundaries',
+  'list-pagination',
+  'batch-stress',
+]);
+
+function resolveNodeExecutable(): string {
+  const candidates: string[] = [];
+  if (process.env.QA_NODE_BIN) candidates.push(process.env.QA_NODE_BIN);
+  if (process.env.NVM_BIN) candidates.push(path.join(process.env.NVM_BIN, 'node'));
+
+  const nvmVersionsDir = path.join(os.homedir(), '.nvm', 'versions', 'node');
+  try {
+    if (fs.existsSync(nvmVersionsDir)) {
+      const versions = fs.readdirSync(nvmVersionsDir).sort().reverse();
+      for (const ver of versions) {
+        candidates.push(path.join(nvmVersionsDir, ver, 'bin', 'node'));
+      }
+    }
+  } catch {
+    // 忽略扫描失败，继续尝试系统默认路径
+  }
+
+  candidates.push('/opt/homebrew/bin/node', '/usr/local/bin/node');
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return 'node';
+}
+
+ipcMain.handle('stop-security-key-case', async () => {
+  if (!activeSecurityKeyChild) {
+    return { stopped: false, message: '当前没有运行中的安全密钥任务' };
+  }
+  try {
+    activeSecurityKeyChild.kill('SIGTERM');
+    activeSecurityKeyChild = null;
+    sendMcpLogToRenderer({ type: 'info', action: 'security-key', detail: '已中止当前安全密钥测试任务' });
+    return { stopped: true, message: '已发送中止信号' };
+  } catch (err) {
+    return { stopped: false, message: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle(
+  'run-security-key-case',
+  async (
+    _event,
+    payload: { caseId: string; device?: string; pin?: string; fidoCount?: number }
+  ): Promise<{ ok: boolean; exitCode: number; summary: string }> => {
+    if (activeSecurityKeyChild) {
+      return { ok: false, exitCode: 1, summary: '已有安全密钥测试任务正在运行，请先等待完成或点击停止' };
+    }
+    const repoRoot = path.resolve(__dirname, '..');
+    const runnerScript = path.join(repoRoot, 'scripts', 'security_key_panel_runner.mjs');
+    if (!fs.existsSync(runnerScript)) {
+      return { ok: false, exitCode: 1, summary: `未找到执行脚本: ${runnerScript}` };
+    }
+
+    if (!ALLOWED_SECURITY_KEY_CASES.has(payload.caseId)) {
+      return { ok: false, exitCode: 1, summary: `不支持的安全密钥测试项: ${String(payload.caseId || '')}` };
+    }
+    const safeDevice = /^[a-z0-9_-]{1,24}$/i.test(payload.device || '') ? String(payload.device) : 'neo';
+    const safePin = /^\d{1,16}$/.test(payload.pin || '') ? String(payload.pin) : '0000';
+
+    const args = [
+      runnerScript,
+      '--case',
+      payload.caseId,
+      '--device',
+      safeDevice,
+      '--pin',
+      safePin,
+    ];
+    if (payload.fidoCount && Number.isFinite(payload.fidoCount)) {
+      const clampedCount = Math.min(100, Math.max(1, Math.round(payload.fidoCount)));
+      args.push('--fido-count', String(clampedCount));
+    }
+
+    const nodeBin = resolveNodeExecutable();
+    sendMcpLogToRenderer({
+      type: 'request',
+      action: `security-key:${payload.caseId}`,
+      detail: `启动安全密钥测试项 (${payload.caseId}, device=${safeDevice})`,
+    });
+
+    return new Promise((resolvePromise) => {
+      const child = spawn(nodeBin, args, {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          PATH: `${path.dirname(nodeBin)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}`,
+        },
+      });
+      activeSecurityKeyChild = child;
+
+      let lastLine = '';
+      const pushLines = (chunk: Buffer, isErr: boolean) => {
+        const text = chunk.toString('utf-8');
+        for (const rawLine of text.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          lastLine = line;
+          sendMcpLogToRenderer({
+            type: isErr ? 'error' : 'info',
+            action: `security-key:${payload.caseId}`,
+            detail: line,
+          });
+        }
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => pushLines(chunk, false));
+      child.stderr?.on('data', (chunk: Buffer) => pushLines(chunk, true));
+
+      child.on('error', (err) => {
+        activeSecurityKeyChild = null;
+        const msg = err instanceof Error ? err.message : String(err);
+        sendMcpLogToRenderer({ type: 'error', action: `security-key:${payload.caseId}`, detail: msg });
+        resolvePromise({ ok: false, exitCode: 1, summary: msg });
+      });
+
+      child.on('close', (code) => {
+        activeSecurityKeyChild = null;
+        const exitCode = typeof code === 'number' ? code : 1;
+        const ok = exitCode === 0;
+        const summary = lastLine || (ok ? '执行通过' : `退出码 ${exitCode}`);
+        sendMcpLogToRenderer({
+          type: ok ? 'response' : 'error',
+          action: `security-key:${payload.caseId}`,
+          detail: ok ? `通过: ${summary}` : `失败 (${exitCode}): ${summary}`,
+        });
+        resolvePromise({ ok, exitCode, summary });
+      });
+    });
+  }
+);

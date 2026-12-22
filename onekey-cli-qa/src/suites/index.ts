@@ -19,6 +19,7 @@ import { pubkeySuite } from './pubkeySuite';
 import { pubkeyVariantSuite } from './pubkeyVariantSuite';
 import { receiveAddressVerifySuite } from './receiveAddressVerifySuite';
 import { securityCheckSuite } from './securityCheckSuite';
+import { securityKeySuite } from './securityKeySuite';
 import { slip39AddressSuite } from './slip39AddressSuite';
 import { slip39CheckBackupSuite } from './slip39CheckBackupSuite';
 import { slip39CreateBackupSuite } from './slip39CreateBackupSuite';
@@ -43,6 +44,7 @@ export const ALL_SUITES: TestSuiteDefinition[] = [
   receiveAddressVerifySuite,
   chainMethodsSuite,
   securityCheckSuite,
+  securityKeySuite,
   hiddenWalletSuite,
   hiddenWalletVariantsSuite,
   hiddenWalletSpecialSuite,
@@ -71,7 +73,8 @@ export const SUITE_PRESETS: Record<string, string[]> = {
       s.id !== 'import-slip39-verify' &&
       s.id !== 'slip39-check-backup' &&
       s.id !== 'slip39-create-backup' &&
-      s.id !== 'api-verify'
+      s.id !== 'api-verify' &&
+      s.id !== 'security-key'
   ).map(s => s.id),
 };
 
