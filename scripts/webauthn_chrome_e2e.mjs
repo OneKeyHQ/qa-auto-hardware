@@ -40,7 +40,8 @@ const MCP_URL = process.env.MCP_URL || 'http://localhost:3847/mcp';
 const REPORT_DIR =
   process.env.REPORT_DIR || path.resolve(REPO_ROOT, 'onekey-cli-qa', 'reports');
 const USERNAME = process.env.WEBAUTHN_USER || 'qa_chrome_e2e_01';
-const URL = 'https://webauthn.io/';
+const TARGET_URL = 'https://webauthn.io/';
+const TARGET_RP_ID = new URL(TARGET_URL).hostname;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -168,7 +169,8 @@ async function waitAndConfirmOnDevice(kind, timeoutMs = 28_000) {
       }
     } else if (tapped) {
       // Prompt dismissed after tap -> wait for loading to settle
-      if (!/加载中/.test(text) && (text.includes('webauthn.io') || text.includes('安全密钥'))) {
+      const ocrTokens = text.split(/\s+/);
+      if (!/加载中/.test(text) && (ocrTokens.some((tok) => tok === TARGET_RP_ID) || text.includes('安全密钥'))) {
         return { ok: true, promptSeen, promptOcr, cameraFrame, afterOcr: text };
       }
     }
@@ -204,7 +206,7 @@ async function waitDeviceListSettle(maxMs = 15_000) {
 
 const startedAt = Date.now();
 const report = {
-  url: URL,
+  url: TARGET_URL,
   username: USERNAME,
   browser: 'Google Chrome (real channel)',
   steps: [],
@@ -224,8 +226,8 @@ try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
 
-  console.log(`[chrome] 正在打开 ${URL} ...`);
-  await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+  console.log(`[chrome] 正在打开 ${TARGET_URL} ...`);
+  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
   await page.waitForTimeout(1500);
 
   // Inspect form controls on webauthn.io
