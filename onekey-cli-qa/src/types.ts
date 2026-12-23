@@ -117,6 +117,30 @@ export interface RunConfig {
   initDurationIntervalMs?: number;
   /** Allow destructive deviceWipe step inside LockDeviceTest (default: false). */
   allowWipeInFunctional?: boolean;
+  /** FIDO2/Security Key: number of resident credentials to register in security-key suite (default: 50). */
+  fidoCount?: number;
+  /** FIDO2/Security Key: 1-based starting sequence index for generated usernames (default: 1). */
+  fidoStartIndex?: number;
+  /** FIDO2/Security Key: Relying Party ID (default: webauthn.io). */
+  fidoRpId?: string;
+  /** FIDO2/Security Key: username prefix for batch registration (default: qa_fido_). */
+  fidoPrefix?: string;
+  /** FIDO2/Security Key: verify CTAP2 getAssertion auth on sampled credentials after batch add (default: false). */
+  fidoVerifyAuth?: boolean;
+  /** FIDO2/Security Key: run cancel/reject negative registration test before batch add (default: false). */
+  fidoIncludeNegative?: boolean;
+  /** FIDO2/Security Key: after batch add completes, attempt one extra overflow registration (e.g. #61) and assert storage-full rejection (default: false). */
+  fidoTestLimit?: boolean;
+  /** FIDO2/Security Key: test detail view, delete-cancel, delete-confirm, deleted-cred auth failure, and re-adding to restore 60-key cap (default: false). */
+  fidoTestDelete?: boolean;
+  /** FIDO2/Security Key: test new-firmware precondition gates (rejected outside Security Key app on Home screen & while locked, then recovers after unlock + re-open) (default: false). */
+  fidoTestGate?: boolean;
+  /** FIDO2/Security Key: test full multi-page list pagination (forward to last page, reverse, boundary disabled checks, and mid-page detail return) (default: false). */
+  fidoTestPagination?: boolean;
+  /** FIDO2/Security Key: test special username boundaries (Chinese, Emoji, 128-char long, special symbols) with register + list/detail photos + auth (default: false). */
+  fidoTestSpecialUsers?: boolean;
+  /** FIDO2/Security Key: optional Python interpreter path with python-fido2 installed. */
+  fidoPythonBin?: string;
   readonlyOnly: boolean;
   showOnDevice: boolean;
   includeLockTest: boolean;

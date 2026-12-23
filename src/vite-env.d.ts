@@ -237,5 +237,13 @@ interface Window {
     onMcpServerReady: (callback: (info: { port: number }) => void) => void;
     // MCP Logs
     onMcpLog: (callback: (log: McpLogPayload) => void) => () => void;
+    // Security Key (FIDO2 / WebAuthn) panel actions
+    runSecurityKeyCase: (payload: {
+      caseId: string;
+      device?: string;
+      pin?: string;
+      fidoCount?: number;
+    }) => Promise<{ ok: boolean; exitCode: number; summary: string }>;
+    stopSecurityKeyCase: () => Promise<{ stopped: boolean; message: string }>;
   };
 }

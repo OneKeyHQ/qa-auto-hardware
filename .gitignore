@@ -77,3 +77,6 @@ mnemonics.local.json
 ./claude/worktrees/*
 # Python bytecode
 scripts/__pycache__/
+
+# Local recorded demo videos & preview frames
+demo-videos/

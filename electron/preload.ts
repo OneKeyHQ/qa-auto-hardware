@@ -393,6 +393,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('mcp-log', handler);
     };
   },
+
+  // Security Key (FIDO2 / WebAuthn) panel actions
+  runSecurityKeyCase: (payload: {
+    caseId: string;
+    device?: string;
+    pin?: string;
+    fidoCount?: number;
+  }) =>
+    ipcRenderer.invoke('run-security-key-case', payload) as Promise<{
+      ok: boolean;
+      exitCode: number;
+      summary: string;
+    }>,
+
+  stopSecurityKeyCase: () =>
+    ipcRenderer.invoke('stop-security-key-case') as Promise<{
+      stopped: boolean;
+      message: string;
+    }>,
 });
 
 // MCP Log entry type
@@ -469,6 +488,14 @@ declare global {
       onMcpServerReady: (callback: (info: { port: number }) => void) => void;
       // MCP Logs
       onMcpLog: (callback: (log: McpLogPayload) => void) => () => void;
+      // Security Key (FIDO2 / WebAuthn) panel actions
+      runSecurityKeyCase: (payload: {
+        caseId: string;
+        device?: string;
+        pin?: string;
+        fidoCount?: number;
+      }) => Promise<{ ok: boolean; exitCode: number; summary: string }>;
+      stopSecurityKeyCase: () => Promise<{ stopped: boolean; message: string }>;
     };
   }
 }
