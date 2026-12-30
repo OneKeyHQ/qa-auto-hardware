@@ -1,0 +1,16 @@
+{
+  "syncedAt": "2026-12-07T05:33:31.888Z",
+  "sourceSdkDir": "/Users/chole/workspace/hardware-js-sdk",
+  "cliVersion": "1.2.0-alpha.78",
+  "counts": {
+    "addressDatasets": 36,
+    "addressVariantDatasets": 36,
+    "pubkeyDatasets": 36,
+    "pubkeyVariantDatasets": 2,
+    "chainMethodGroups": 5,
+    "chainMethodCases": 56,
+    "securityCheckMethods": 34,
+    "slip39AddressDatasets": 20,
+    "slip39PubkeyDatasets": 20
+  }
+}

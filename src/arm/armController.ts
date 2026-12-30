@@ -4,7 +4,7 @@
  */
 export const ARM_CONTROLLER_CONFIG = {
   /** Default server IP address */
-  defaultServerIP: '192.168.6.80',
+  defaultServerIP: '192.168.6.132',
   /** API service port */
   apiPort: '8082',
   /** Default COM port */

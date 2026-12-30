@@ -65,6 +65,14 @@ export interface AutoStep {
     keys: { x: number; y: number }[];
     backspace: { x: number; y: number };
   };
+  /** Optional OCR precondition: wait until any of these text targets appears on screen before executing. */
+  waitForText?: string | string[];
+  /** Optional OCR-driven click: locate this text on screen and click its calibrated arm coordinate (falls back to x,y). */
+  clickText?: string | string[];
+  /** Optional post-click verification: expect any of these text targets after clicking; auto-recovers via back action on error page. */
+  expectedAfterText?: string | string[];
+  /** Optional visual confirmation: verify screen changed after clicking. */
+  verifyScreenChanged?: boolean;
 }
 
 /**

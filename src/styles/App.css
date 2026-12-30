@@ -81,6 +81,18 @@
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
 }
 
+.tab-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.tab-pane--hidden {
+  display: none;
+}
+
 /* Shared Button Styles */
 .btn {
   padding: var(--spacing-sm) var(--spacing-xl);

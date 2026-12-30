@@ -1,15 +1,23 @@
 import { app, BrowserWindow, ipcMain, net } from 'electron';
+import { spawn, type ChildProcess } from 'child_process';
+import { randomUUID } from 'crypto';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { QAAutoHardwareMcpServer } from './mcp';
-import { runPaddleOcrEn, stopPaddleOcrEnDaemon } from './paddleOcrEn';
+import { runPaddleOcrEn, stopPaddleOcrEnDaemon, type PaddleOcrLayoutHint } from './paddleOcrEn';
 import {
   setArmStateChangeListener,
+  setStopSequenceListener,
   setFrameCaptureCallback,
   setMcpLogCallback,
   setPreOcrCaptureCallback,
   setMnemonicOcrCallback,
   setRendererSequenceExecutionCallback,
   setVerifyOcrCallback,
+  setScreenScanCallback,
+  setWaitScreenStableCallback,
+  setCalibrationSyncCallback,
   getArmState,
   updateArmState,
   resetArmState,
@@ -21,7 +29,10 @@ import {
   type MnemonicOcrRequest,
   type RendererSequenceExecutionResult,
   type VerifyOcrResult,
+  type ScreenScanRequest,
+  type ScreenScanResult,
 } from './mcp/state';
+import type { FrameStabilityOptions, FrameStabilityResult } from '../src/ocr/frameStability';
 import { saveCaptureToDownloads } from './saveCapture';
 import { resolveSequenceStepsByIdForDevice } from './mcp/sequenceSetResolver';
 
@@ -46,15 +57,68 @@ setArmStateChangeListener((state) => {
   mainWindow?.webContents.send('arm-state-changed', state);
 });
 
-/** Pending frame capture resolve function */
-let pendingFrameResolve: ((frame: string | null) => void) | null = null;
+// Forward MCP stop-sequence signal to renderer so UI-driven sequence execution aborts promptly.
+setStopSequenceListener((stopped) => {
+  if (stopped) {
+    mainWindow?.webContents.send('mcp-stop-sequence');
+  }
+});
 
-/** Pending OCR-input capture resolve function */
-let pendingPreOcrResolve: ((payload: string | null) => void) | null = null;
-let pendingMnemonicOcrResolve: ((payload: MnemonicOcrResult | null) => void) | null = null;
-let pendingVerifyOcrResolve: ((payload: VerifyOcrResult | null) => void) | null = null;
-let pendingRendererSequenceResolve: ((payload: RendererSequenceExecutionResult | null) => void) | null =
-  null;
+interface PendingIpcEntry<T> {
+  resolve: (value: T) => void;
+  timeout: NodeJS.Timeout;
+}
+
+/** Pending IPC request maps keyed by requestId to prevent concurrent overwrite/crosstalk */
+const pendingFrameRequests = new Map<string, PendingIpcEntry<string | null>>();
+const pendingPreOcrRequests = new Map<string, PendingIpcEntry<string | null>>();
+const pendingMnemonicOcrRequests = new Map<string, PendingIpcEntry<MnemonicOcrResult | null>>();
+const pendingVerifyOcrRequests = new Map<string, PendingIpcEntry<VerifyOcrResult | null>>();
+const pendingScreenScanRequests = new Map<string, PendingIpcEntry<ScreenScanResult | null>>();
+const pendingWaitStableRequests = new Map<string, PendingIpcEntry<FrameStabilityResult | null>>();
+const pendingRendererSequenceRequests = new Map<
+  string,
+  PendingIpcEntry<RendererSequenceExecutionResult | null>
+>();
+
+function resolvePendingIpc<T>(
+  map: Map<string, PendingIpcEntry<T>>,
+  value: T,
+  requestId?: string
+): void {
+  const targetKey = requestId && map.has(requestId)
+    ? requestId
+    : (!requestId ? map.keys().next().value : undefined);
+  if (!targetKey) return;
+  const entry = map.get(targetKey);
+  if (!entry) return;
+  clearTimeout(entry.timeout);
+  map.delete(targetKey);
+  entry.resolve(value);
+}
+
+function flushAllPendingIpc(reason: string): void {
+  const flush = <T,>(map: Map<string, PendingIpcEntry<T>>, fallback: T) => {
+    for (const [, entry] of map) {
+      clearTimeout(entry.timeout);
+      entry.resolve(fallback);
+    }
+    map.clear();
+  };
+  flush(pendingFrameRequests, null);
+  flush(pendingPreOcrRequests, null);
+  flush(pendingMnemonicOcrRequests, null);
+  flush(pendingVerifyOcrRequests, null);
+  flush(pendingScreenScanRequests, null);
+  flush(pendingWaitStableRequests, null);
+  flush(pendingRendererSequenceRequests, {
+    success: false,
+    message: reason,
+    sequenceId: '',
+    stepsCompleted: 0,
+    totalSteps: 0,
+  });
+}
 let armDisconnectInFlight: Promise<void> | null = null;
 let hasCompletedArmCleanupBeforeQuit = false;
 
@@ -71,6 +135,7 @@ if (shouldUseSingleInstanceLock && !gotSingleInstanceLock) {
 }
 
 interface RendererSequenceExecutionRequestPayload {
+  requestId: string;
   sequenceId: string;
   deviceTestSetId?: string;
   armState: {
@@ -124,10 +189,12 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    flushAllPendingIpc('Main window closed before renderer responded');
   });
 }
 
 const HTTP_REQUEST_RETRY_DELAYS_MS = [250, 600] as const;
+const HTTP_REQUEST_TIMEOUT_MS = 15 * 1000;
 
 function isRetryableNetError(message: string): boolean {
   const normalized = message.toLowerCase();
@@ -156,7 +223,8 @@ function formatRequestTarget(url: string): string {
 
 async function performNetRequest(
   url: string,
-  context = 'ui-http-request'
+  context = 'ui-http-request',
+  timeoutMs = HTTP_REQUEST_TIMEOUT_MS
 ): Promise<{ status: number | undefined; data: string }> {
   let lastError: Error | null = null;
   const target = formatRequestTarget(url);
@@ -169,6 +237,30 @@ async function performNetRequest(
       return await new Promise((resolve, reject) => {
         const request = net.request(url);
         let responseData = '';
+        let settled = false;
+
+        const finishResolve = (value: { status: number | undefined; data: string }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        };
+
+        const finishReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        };
+
+        const timer = setTimeout(() => {
+          try {
+            request.abort();
+          } catch {
+            // ignore abort errors
+          }
+          finishReject(new Error(`Request timed out after ${timeoutMs}ms (${target})`));
+        }, timeoutMs);
 
         request.on('response', (response) => {
           response.on('data', (chunk) => {
@@ -179,19 +271,19 @@ async function performNetRequest(
             console.log(
               `[http-request][${context}] success status=${response.statusCode ?? 'unknown'} elapsed=${Date.now() - startedAt}ms <- ${target}`
             );
-            resolve({
+            finishResolve({
               status: response.statusCode,
               data: responseData,
             });
           });
 
           response.on('error', (error: Error) => {
-            reject(new Error(`Response error: ${error.message}`));
+            finishReject(new Error(`Response error: ${error.message}`));
           });
         });
 
         request.on('error', (error) => {
-          reject(new Error(`Request error: ${error.message}`));
+          finishReject(new Error(`Request error: ${error.message}`));
         });
 
         request.end();
@@ -307,26 +399,20 @@ async function tryRecoverArmConnection(
  * Sends request to renderer and waits for response.
  */
 async function captureFrameFromRenderer(): Promise<string | null> {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     console.warn('Cannot capture frame: mainWindow is null');
     return null;
   }
 
+  const requestId = randomUUID();
   return new Promise((resolve) => {
-    // Set timeout in case renderer doesn't respond
     const timeout = setTimeout(() => {
-      pendingFrameResolve = null;
+      pendingFrameRequests.delete(requestId);
       resolve(null);
     }, 5000);
 
-    pendingFrameResolve = (frame: string | null) => {
-      clearTimeout(timeout);
-      pendingFrameResolve = null;
-      resolve(frame);
-    };
-
-    // Request frame from renderer
-    mainWindow.webContents.send('mcp-capture-frame-request');
+    pendingFrameRequests.set(requestId, { resolve, timeout });
+    mainWindow?.webContents.send('mcp-capture-frame-request', { requestId });
   });
 }
 
@@ -335,49 +421,41 @@ async function captureFrameFromRenderer(): Promise<string | null> {
  * Returns data URL or base64 of the image sent to the OCR library, or null.
  */
 async function getPreOcrImageFromRenderer(): Promise<string | null> {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     console.warn('Cannot capture OCR-input image: mainWindow is null');
     return null;
   }
 
+  const requestId = randomUUID();
   return new Promise((resolve) => {
     const timeout = setTimeout(() => {
-      pendingPreOcrResolve = null;
+      pendingPreOcrRequests.delete(requestId);
       resolve(null);
     }, 5000);
 
-    pendingPreOcrResolve = (payload: string | null) => {
-      clearTimeout(timeout);
-      pendingPreOcrResolve = null;
-      resolve(payload);
-    };
-
-    mainWindow.webContents.send('capture-pre-ocr-request');
+    pendingPreOcrRequests.set(requestId, { resolve, timeout });
+    mainWindow?.webContents.send('capture-pre-ocr-request', { requestId });
   });
 }
 
 async function runMnemonicOcrFromRenderer(
   request?: MnemonicOcrRequest
 ): Promise<MnemonicOcrResult | null> {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     console.warn('Cannot run mnemonic OCR: mainWindow is null');
     return null;
   }
 
+  const requestId = randomUUID();
   return new Promise((resolve) => {
     const timeout = setTimeout(() => {
       console.warn('Timed out waiting for mnemonic OCR response from renderer');
-      pendingMnemonicOcrResolve = null;
+      pendingMnemonicOcrRequests.delete(requestId);
       resolve(null);
     }, 50000);
 
-    pendingMnemonicOcrResolve = (payload: MnemonicOcrResult | null) => {
-      clearTimeout(timeout);
-      pendingMnemonicOcrResolve = null;
-      resolve(payload);
-    };
-
-    mainWindow.webContents.send('mcp-ocr-request', request || null);
+    pendingMnemonicOcrRequests.set(requestId, { resolve, timeout });
+    mainWindow?.webContents.send('mcp-ocr-request', { ...(request || {}), requestId });
   });
 }
 
@@ -385,13 +463,15 @@ async function runSequenceInRenderer(
   sequenceId: string,
   deviceTestSetId?: string
 ): Promise<RendererSequenceExecutionResult | null> {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     console.warn('Cannot run sequence in renderer: mainWindow is null');
     return null;
   }
 
+  const requestId = randomUUID();
   const armState = getArmState();
   const payload: RendererSequenceExecutionRequestPayload = {
+    requestId,
     sequenceId,
     deviceTestSetId,
     armState: {
@@ -407,40 +487,83 @@ async function runSequenceInRenderer(
   return new Promise((resolve) => {
     const timeout = setTimeout(() => {
       console.warn(`Timed out waiting for renderer sequence response: ${sequenceId}`);
-      pendingRendererSequenceResolve = null;
-      resolve(null);
+      pendingRendererSequenceRequests.delete(requestId);
+      // Signal renderer to stop and return an explicit failure result (NOT null),
+      // so execute-sequence never falls back to re-running the sequence from step 1.
+      mainWindow?.webContents.send('mcp-stop-sequence');
+      resolve({
+        success: false,
+        message: `Sequence "${sequenceId}" timed out after 5 minutes in renderer`,
+        sequenceId,
+        stepsCompleted: 0,
+        totalSteps: 0,
+      });
     }, 5 * 60 * 1000);
 
-    pendingRendererSequenceResolve = (result: RendererSequenceExecutionResult | null) => {
-      clearTimeout(timeout);
-      pendingRendererSequenceResolve = null;
-      resolve(result);
-    };
-
-    mainWindow.webContents.send('mcp-execute-sequence-request', payload);
+    pendingRendererSequenceRequests.set(requestId, { resolve, timeout });
+    mainWindow?.webContents.send('mcp-execute-sequence-request', payload);
   });
 }
 
 async function runVerifyOcrFromRenderer(): Promise<VerifyOcrResult | null> {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     console.warn('Cannot run verify OCR: mainWindow is null');
     return null;
   }
 
+  const requestId = randomUUID();
   return new Promise((resolve) => {
     const timeout = setTimeout(() => {
       console.warn('Timed out waiting for verify OCR response from renderer');
-      pendingVerifyOcrResolve = null;
+      pendingVerifyOcrRequests.delete(requestId);
       resolve(null);
     }, 50000);
 
-    pendingVerifyOcrResolve = (payload: VerifyOcrResult | null) => {
-      clearTimeout(timeout);
-      pendingVerifyOcrResolve = null;
-      resolve(payload);
-    };
+    pendingVerifyOcrRequests.set(requestId, { resolve, timeout });
+    mainWindow?.webContents.send('mcp-verify-ocr-request', { requestId });
+  });
+}
 
-    mainWindow.webContents.send('mcp-verify-ocr-request');
+async function runScreenScanFromRenderer(
+  request?: ScreenScanRequest
+): Promise<ScreenScanResult | null> {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    console.warn('Cannot run screen scan: mainWindow is null');
+    return null;
+  }
+
+  const requestId = randomUUID();
+  return new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      console.warn('Timed out waiting for screen scan response from renderer');
+      pendingScreenScanRequests.delete(requestId);
+      resolve(null);
+    }, 25000);
+
+    pendingScreenScanRequests.set(requestId, { resolve, timeout });
+    mainWindow?.webContents.send('mcp-screen-scan-request', { ...(request || {}), requestId });
+  });
+}
+
+async function waitForScreenStableInRenderer(
+  options?: FrameStabilityOptions
+): Promise<FrameStabilityResult | null> {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    console.warn('Cannot wait for screen stability: mainWindow is null');
+    return null;
+  }
+
+  const requestId = randomUUID();
+  const timeoutMs = Math.max(5000, (options?.maxWaitMs ?? 2800) + 3000);
+  return new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      console.warn('Timed out waiting for frame stability response from renderer');
+      pendingWaitStableRequests.delete(requestId);
+      resolve(null);
+    }, timeoutMs);
+
+    pendingWaitStableRequests.set(requestId, { resolve, timeout });
+    mainWindow?.webContents.send('mcp-wait-stable-request', { ...(options || {}), requestId });
   });
 }
 
@@ -467,6 +590,13 @@ async function startMcpServer(): Promise<void> {
   setMnemonicOcrCallback(runMnemonicOcrFromRenderer);
   setRendererSequenceExecutionCallback(runSequenceInRenderer);
   setVerifyOcrCallback(runVerifyOcrFromRenderer);
+  setScreenScanCallback(runScreenScanFromRenderer);
+  setWaitScreenStableCallback(waitForScreenStableInRenderer);
+  setCalibrationSyncCallback(async (deviceTestSetId, calibration) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    mainWindow.webContents.send('mcp-set-calibration', { deviceTestSetId, calibration });
+    return true;
+  });
 
   // Set up MCP log callback to forward logs to renderer
   setMcpLogCallback(sendMcpLogToRenderer);
@@ -475,15 +605,15 @@ async function startMcpServer(): Promise<void> {
   mcpServer = new QAAutoHardwareMcpServer(httpRequest);
   const port = await mcpServer.start();
 
-  // Warm up the OCR daemon in the background so the first real recognition
-  // doesn't pay the model cold-start cost (can exceed the sequence OCR timeout).
+  // Warm up the OCR daemon (both det + rec) in the background so the first real recognition
+  // doesn't pay the model cold-start cost.
   void (async () => {
     const blankPng =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
     const startedAt = Date.now();
     try {
-      await runPaddleOcrEn({ imageDataUrl: blankPng, layoutHint: 'generic' });
-      console.log(`[paddleOcrEn] warmup done in ${Date.now() - startedAt}ms`);
+      await runPaddleOcrEn({ imageDataUrl: blankPng, layoutHint: 'screen-scan' });
+      console.log(`[paddleOcrEn] det+rec warmup done in ${Date.now() - startedAt}ms`);
     } catch (err) {
       console.warn('[paddleOcrEn] warmup failed:', err instanceof Error ? err.message : err);
     }
@@ -687,7 +817,7 @@ ipcMain.handle(
 );
 
 /**
- * IPC handler: Runs PP-OCRv6 small OCR inference in a Python subprocess.
+ * IPC handler: Runs PP-OCRv6 OCR inference in the Python ONNX Runtime daemon.
  */
 ipcMain.handle(
   'paddleocr-en-recognize',
@@ -695,7 +825,7 @@ ipcMain.handle(
     _event,
     payload: {
       imageDataUrl: string;
-      layoutHint?: 'mnemonic' | 'verify-options' | 'verify-number' | 'generic';
+      layoutHint?: PaddleOcrLayoutHint;
       expectedWordCount?: number;
       recVariantCount?: number;
       wordlistHint?: 'bip39' | 'slip39';
@@ -707,35 +837,176 @@ ipcMain.handle(
  * IPC listener: Receives captured frame from renderer process.
  * Called in response to 'mcp-capture-frame-request'.
  */
-ipcMain.on('mcp-capture-frame-response', (_event, frame: string | null) => {
-  if (pendingFrameResolve) {
-    pendingFrameResolve(frame);
-  }
+ipcMain.on('mcp-capture-frame-response', (_event, frame: string | null, requestId?: string) => {
+  resolvePendingIpc(pendingFrameRequests, frame, requestId);
 });
 
-ipcMain.on('capture-pre-ocr-response', (_event, payload: string | null) => {
-  if (pendingPreOcrResolve) {
-    pendingPreOcrResolve(payload);
-  }
+ipcMain.on('capture-pre-ocr-response', (_event, payload: string | null, requestId?: string) => {
+  resolvePendingIpc(pendingPreOcrRequests, payload, requestId);
 });
 
-ipcMain.on('mcp-ocr-response', (_event, payload: MnemonicOcrResult | null) => {
-  if (pendingMnemonicOcrResolve) {
-    pendingMnemonicOcrResolve(payload);
-  }
+ipcMain.on('mcp-ocr-response', (_event, payload: MnemonicOcrResult | null, requestId?: string) => {
+  resolvePendingIpc(pendingMnemonicOcrRequests, payload, requestId);
 });
 
 ipcMain.on(
   'mcp-execute-sequence-response',
-  (_event, payload: RendererSequenceExecutionResult | null) => {
-    if (pendingRendererSequenceResolve) {
-      pendingRendererSequenceResolve(payload);
-    }
+  (_event, payload: RendererSequenceExecutionResult | null, requestId?: string) => {
+    resolvePendingIpc(pendingRendererSequenceRequests, payload, requestId);
   }
 );
 
-ipcMain.on('mcp-verify-ocr-response', (_event, payload: VerifyOcrResult | null) => {
-  if (pendingVerifyOcrResolve) {
-    pendingVerifyOcrResolve(payload);
+ipcMain.on('mcp-verify-ocr-response', (_event, payload: VerifyOcrResult | null, requestId?: string) => {
+  resolvePendingIpc(pendingVerifyOcrRequests, payload, requestId);
+});
+
+ipcMain.on('mcp-screen-scan-response', (_event, payload: ScreenScanResult | null, requestId?: string) => {
+  resolvePendingIpc(pendingScreenScanRequests, payload, requestId);
+});
+
+ipcMain.on('mcp-wait-stable-response', (_event, payload: FrameStabilityResult | null, requestId?: string) => {
+  resolvePendingIpc(pendingWaitStableRequests, payload, requestId);
+});
+
+let activeSecurityKeyChild: ChildProcess | null = null;
+
+const ALLOWED_SECURITY_KEY_CASES = new Set([
+  'open-app',
+  'precondition-gate',
+  'ctap-single',
+  'chrome-webauthn',
+  'username-boundaries',
+  'list-pagination',
+  'batch-stress',
+]);
+
+function resolveNodeExecutable(): string {
+  const candidates: string[] = [];
+  if (process.env.QA_NODE_BIN) candidates.push(process.env.QA_NODE_BIN);
+  if (process.env.NVM_BIN) candidates.push(path.join(process.env.NVM_BIN, 'node'));
+
+  const nvmVersionsDir = path.join(os.homedir(), '.nvm', 'versions', 'node');
+  try {
+    if (fs.existsSync(nvmVersionsDir)) {
+      const versions = fs.readdirSync(nvmVersionsDir).sort().reverse();
+      for (const ver of versions) {
+        candidates.push(path.join(nvmVersionsDir, ver, 'bin', 'node'));
+      }
+    }
+  } catch {
+    // 忽略扫描失败，继续尝试系统默认路径
+  }
+
+  candidates.push('/opt/homebrew/bin/node', '/usr/local/bin/node');
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return 'node';
+}
+
+ipcMain.handle('stop-security-key-case', async () => {
+  if (!activeSecurityKeyChild) {
+    return { stopped: false, message: '当前没有运行中的安全密钥任务' };
+  }
+  try {
+    activeSecurityKeyChild.kill('SIGTERM');
+    activeSecurityKeyChild = null;
+    sendMcpLogToRenderer({ type: 'info', action: 'security-key', detail: '已中止当前安全密钥测试任务' });
+    return { stopped: true, message: '已发送中止信号' };
+  } catch (err) {
+    return { stopped: false, message: err instanceof Error ? err.message : String(err) };
   }
 });
+
+ipcMain.handle(
+  'run-security-key-case',
+  async (
+    _event,
+    payload: { caseId: string; device?: string; pin?: string; fidoCount?: number }
+  ): Promise<{ ok: boolean; exitCode: number; summary: string }> => {
+    if (activeSecurityKeyChild) {
+      return { ok: false, exitCode: 1, summary: '已有安全密钥测试任务正在运行，请先等待完成或点击停止' };
+    }
+    const repoRoot = path.resolve(__dirname, '..');
+    const runnerScript = path.join(repoRoot, 'scripts', 'security_key_panel_runner.mjs');
+    if (!fs.existsSync(runnerScript)) {
+      return { ok: false, exitCode: 1, summary: `未找到执行脚本: ${runnerScript}` };
+    }
+
+    if (!ALLOWED_SECURITY_KEY_CASES.has(payload.caseId)) {
+      return { ok: false, exitCode: 1, summary: `不支持的安全密钥测试项: ${String(payload.caseId || '')}` };
+    }
+    const safeDevice = /^[a-z0-9_-]{1,24}$/i.test(payload.device || '') ? String(payload.device) : 'neo';
+    const safePin = /^\d{1,16}$/.test(payload.pin || '') ? String(payload.pin) : '0000';
+
+    const args = [
+      runnerScript,
+      '--case',
+      payload.caseId,
+      '--device',
+      safeDevice,
+      '--pin',
+      safePin,
+    ];
+    if (payload.fidoCount && Number.isFinite(payload.fidoCount)) {
+      const clampedCount = Math.min(100, Math.max(1, Math.round(payload.fidoCount)));
+      args.push('--fido-count', String(clampedCount));
+    }
+
+    const nodeBin = resolveNodeExecutable();
+    sendMcpLogToRenderer({
+      type: 'request',
+      action: `security-key:${payload.caseId}`,
+      detail: `启动安全密钥测试项 (${payload.caseId}, device=${safeDevice})`,
+    });
+
+    return new Promise((resolvePromise) => {
+      const child = spawn(nodeBin, args, {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          PATH: `${path.dirname(nodeBin)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}`,
+        },
+      });
+      activeSecurityKeyChild = child;
+
+      let lastLine = '';
+      const pushLines = (chunk: Buffer, isErr: boolean) => {
+        const text = chunk.toString('utf-8');
+        for (const rawLine of text.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          lastLine = line;
+          sendMcpLogToRenderer({
+            type: isErr ? 'error' : 'info',
+            action: `security-key:${payload.caseId}`,
+            detail: line,
+          });
+        }
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => pushLines(chunk, false));
+      child.stderr?.on('data', (chunk: Buffer) => pushLines(chunk, true));
+
+      child.on('error', (err) => {
+        activeSecurityKeyChild = null;
+        const msg = err instanceof Error ? err.message : String(err);
+        sendMcpLogToRenderer({ type: 'error', action: `security-key:${payload.caseId}`, detail: msg });
+        resolvePromise({ ok: false, exitCode: 1, summary: msg });
+      });
+
+      child.on('close', (code) => {
+        activeSecurityKeyChild = null;
+        const exitCode = typeof code === 'number' ? code : 1;
+        const ok = exitCode === 0;
+        const summary = lastLine || (ok ? '执行通过' : `退出码 ${exitCode}`);
+        sendMcpLogToRenderer({
+          type: ok ? 'response' : 'error',
+          action: `security-key:${payload.caseId}`,
+          detail: ok ? `通过: ${summary}` : `失败 (${exitCode}): ${summary}`,
+        });
+        resolvePromise({ ok, exitCode, summary });
+      });
+    });
+  }
+);

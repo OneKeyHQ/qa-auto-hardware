@@ -35,7 +35,34 @@ function buildClickStep(
   };
 }
 
-function buildSlideStep(config: DeviceActionRuntimeConfig): AutoStep & { swipeTo: { x: number; y: number } } {
+export interface CustomSlideCoords {
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  swipeSegments?: number;
+  swipeHoldDelay?: number;
+}
+
+function buildSlideStep(
+  config: DeviceActionRuntimeConfig,
+  customSlide?: CustomSlideCoords
+): AutoStep & { swipeTo: { x: number; y: number } } {
+  if (customSlide) {
+    return {
+      label: 'Slide confirm (calibrated)',
+      x: Math.max(0, Math.round(customSlide.fromX)),
+      y: Math.max(0, Math.round(customSlide.fromY)),
+      depth: config.defaultZDepth,
+      swipeTo: {
+        x: Math.max(0, Math.round(customSlide.toX)),
+        y: Math.max(0, Math.round(customSlide.toY)),
+      },
+      swipeSegments: customSlide.swipeSegments ?? 1,
+      swipeSegmentDelay: 60,
+      swipeHoldDelay: customSlide.swipeHoldDelay ?? 350,
+    };
+  }
   return {
     label: 'Slide confirm',
     x: 20,
@@ -52,10 +79,11 @@ export async function executeDeviceAction(
   action: DeviceAction,
   send: DeviceActionSend,
   delay: DeviceActionDelay,
-  config: DeviceActionRuntimeConfig
+  config: DeviceActionRuntimeConfig,
+  customSlide?: CustomSlideCoords
 ): Promise<{ x: number; y: number; message: string }> {
   if (action === 'slide') {
-    const step = buildSlideStep(config);
+    const step = buildSlideStep(config, customSlide);
     await executeSwipeStep(step, send, delay, {
       clickDelay: config.clickDelay,
       zUp: config.zUp,

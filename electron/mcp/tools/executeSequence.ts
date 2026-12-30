@@ -312,6 +312,21 @@ export async function executeExecuteSequence(
     };
   }
 
+  if (shouldStopSequenceExecution()) {
+    return {
+      output: {
+        success: false,
+        message: `Sequence "${sequence.name}" stopped before fallback execution`,
+        sequenceId: sequence.id,
+        sequenceName: sequence.name,
+        deviceTestSetId,
+        stepsCompleted: 0,
+        totalSteps,
+      },
+      frame: null,
+    };
+  }
+
   try {
     for (const { action, steps: actionSteps } of resolvedActions) {
       // action and actionSteps already resolved above

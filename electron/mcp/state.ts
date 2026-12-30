@@ -3,6 +3,9 @@
  * Maintains arm connection status, position, and provides state accessors.
  */
 import type { SequenceOcrSceneConfig } from './ocrScenes';
+import type { OcrBoxItem, ScreenAnalysis } from '../../src/ocr/pageNavigator';
+import type { FrameStabilityOptions, FrameStabilityResult } from '../../src/ocr/frameStability';
+import type { HomographyCalibration } from '../../src/ocr/homography';
 
 export interface ArmState {
   /** Whether the arm is connected */
@@ -23,7 +26,7 @@ export interface ArmState {
 
 /** Default arm controller configuration */
 export const ARM_CONFIG = {
-  defaultServerIP: '192.168.6.80',
+  defaultServerIP: '192.168.6.132',
   apiPort: '8082',
   defaultComPort: 'COM5',
   apiPath: '/MyWcfService/getstring',
@@ -99,6 +102,31 @@ export interface VerifyOcrResult {
   rawOptions: string[];
   matchedOptions: string[];
   mnemonicWords?: string[];
+  numberRawText?: string;
+  /** Calibrated physical arm click coordinate (mm) for the matched option, if calibrated */
+  clickCoord?: { x: number; y: number };
+  reason?: string;
+}
+
+export interface ScreenScanRequest {
+  deviceTestSetId?: 'pro' | 'pro2' | 'neo';
+  waitStable?: boolean;
+  minDelayMs?: number;
+  maxWaitMs?: number;
+}
+
+export interface ScreenScanResult {
+  success: boolean;
+  text: string;
+  confidence: number;
+  elapsedMs: number;
+  frameWidth: number;
+  frameHeight: number;
+  boxes: OcrBoxItem[];
+  analysis: ScreenAnalysis;
+  calibrated: boolean;
+  calibrationRmsMm?: number;
+  stability?: FrameStabilityResult;
   reason?: string;
 }
 
@@ -121,6 +149,12 @@ export interface RendererSequenceExecutionResult {
 
 type MnemonicOcrCallback = (request?: MnemonicOcrRequest) => Promise<MnemonicOcrResult | null>;
 type VerifyOcrCallback = () => Promise<VerifyOcrResult | null>;
+type ScreenScanCallback = (request?: ScreenScanRequest) => Promise<ScreenScanResult | null>;
+type WaitScreenStableCallback = (options?: FrameStabilityOptions) => Promise<FrameStabilityResult | null>;
+type CalibrationSyncCallback = (
+  deviceTestSetId: 'pro' | 'pro2' | 'neo',
+  calibration: HomographyCalibration | null
+) => Promise<boolean>;
 type RendererSequenceExecutionCallback = (
   sequenceId: string,
   deviceTestSetId?: string
@@ -133,6 +167,9 @@ let frameCaptureCallback: FrameCaptureCallback | null = null;
 let preOcrCaptureCallback: PreOcrCaptureCallback | null = null;
 let mnemonicOcrCallback: MnemonicOcrCallback | null = null;
 let verifyOcrCallback: VerifyOcrCallback | null = null;
+let screenScanCallback: ScreenScanCallback | null = null;
+let waitScreenStableCallback: WaitScreenStableCallback | null = null;
+let calibrationSyncCallback: CalibrationSyncCallback | null = null;
 let rendererSequenceExecutionCallback: RendererSequenceExecutionCallback | null = null;
 
 /** MCP Log entry type */
@@ -150,6 +187,14 @@ let mcpLogCallback: McpLogCallback | null = null;
 
 /** Global stop flag for interrupting sequences */
 let shouldStopSequence = false;
+
+/** Listener invoked when stop-sequence is triggered (used to abort renderer-side sequences). */
+type StopSequenceListener = (stopped: boolean) => void;
+let stopSequenceListener: StopSequenceListener | null = null;
+
+export function setStopSequenceListener(listener: StopSequenceListener | null): void {
+  stopSequenceListener = listener;
+}
 
 /** Structured mnemonic storage shared with MCP tools */
 let mnemonicStoreState: StructuredMnemonicStoreState = {
@@ -264,6 +309,47 @@ export async function runVerifyOcr(): Promise<VerifyOcrResult | null> {
   return verifyOcrCallback();
 }
 
+export function setScreenScanCallback(callback: ScreenScanCallback): void {
+  screenScanCallback = callback;
+}
+
+export async function runScreenScan(request?: ScreenScanRequest): Promise<ScreenScanResult | null> {
+  if (!screenScanCallback) {
+    console.warn('Screen scan callback not set');
+    return null;
+  }
+  return screenScanCallback(request);
+}
+
+export function setWaitScreenStableCallback(callback: WaitScreenStableCallback): void {
+  waitScreenStableCallback = callback;
+}
+
+export async function waitForScreenStable(
+  options?: FrameStabilityOptions
+): Promise<FrameStabilityResult | null> {
+  if (!waitScreenStableCallback) {
+    console.warn('Wait screen stable callback not set');
+    return null;
+  }
+  return waitScreenStableCallback(options);
+}
+
+export function setCalibrationSyncCallback(callback: CalibrationSyncCallback): void {
+  calibrationSyncCallback = callback;
+}
+
+export async function syncCalibrationToRenderer(
+  deviceTestSetId: 'pro' | 'pro2' | 'neo',
+  calibration: HomographyCalibration | null
+): Promise<boolean> {
+  if (!calibrationSyncCallback) {
+    console.warn('Calibration sync callback not set');
+    return false;
+  }
+  return calibrationSyncCallback(deviceTestSetId, calibration);
+}
+
 export function setRendererSequenceExecutionCallback(
   callback: RendererSequenceExecutionCallback
 ): void {
@@ -345,6 +431,9 @@ export function sendMcpLog(log: McpLogEntry): void {
  */
 export function setStopSequenceFlag(value: boolean): void {
   shouldStopSequence = value;
+  if (value) {
+    stopSequenceListener?.(true);
+  }
 }
 
 /**

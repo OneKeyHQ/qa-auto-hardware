@@ -12,6 +12,7 @@ interface McpLogEntry {
 function McpLogsPanel() {
   const [logs, setLogs] = useState<McpLogEntry[]>([]);
   const logsEndRef = useRef<HTMLDivElement>(null);
+  const logSeqRef = useRef(0);
 
   // Scroll to bottom when new logs arrive
   const scrollToBottom = () => {
@@ -27,11 +28,13 @@ function McpLogsPanel() {
     const unsubscribe = window.electronAPI?.onMcpLog?.((log) => {
       const now = new Date();
       const time = now.toLocaleTimeString('zh-CN', { hour12: false });
-      
+      logSeqRef.current += 1;
+      const nextId = logSeqRef.current;
+
       setLogs((prev) => [
         ...prev.slice(-99), // Keep last 100 logs
         {
-          id: Date.now(),
+          id: nextId,
           time,
           type: log.type,
           action: log.action,
